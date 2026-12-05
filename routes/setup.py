@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from core.log_config import logger
 from core.auth import _extract_token, authenticate_admin_api_key_token
 from core.initialization import ensure_initialized, get_admin_user, refresh_initialization
-from core.security import hash_password, verify_password
+from core.security import MAX_PASSWORD_INPUT_CHARS, hash_password, verify_user_credentials
 from routes.deps import get_app
 from utils import update_config, load_config_from_db
 from db import DISABLE_DATABASE, async_session_scope
@@ -45,8 +45,8 @@ class SetupStatus(BaseModel):
 
 class SetupInitRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=6, max_length=256)
-    confirm_password: str = Field(..., min_length=6, max_length=256)
+    password: str = Field(..., min_length=6, max_length=MAX_PASSWORD_INPUT_CHARS, strict=True)
+    confirm_password: str = Field(..., min_length=6, max_length=MAX_PASSWORD_INPUT_CHARS, strict=True)
 
     # 可选：允许用户自己指定管理员 API Key（否则自动生成）
     admin_api_key: Optional[str] = Field(default=None)
@@ -58,7 +58,7 @@ class SetupInitResponse(BaseModel):
 
 class SetupLoginRequest(BaseModel):
     username: str
-    password: str
+    password: str = Field(..., max_length=MAX_PASSWORD_INPUT_CHARS, strict=True)
 
 
 class SetupLoginResponse(BaseModel):
@@ -77,7 +77,10 @@ async def _create_admin_user(username: str, password: str, jwt_secret: str) -> N
 
     from db import DB_TYPE
 
-    pwd_hash = hash_password(password)
+    try:
+        pwd_hash = hash_password(password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     jwt_secret = (jwt_secret or "").strip()
 
     # Keep the PR's create-only behavior. The unique id also arbitrates setup
@@ -185,7 +188,7 @@ async def _setup_init(request: Request, payload: SetupInitRequest):
         client_ip = StatsMiddleware._get_client_ip(request.scope, request.scope.get("headers", []))
         authenticate_admin_api_key_token(app, token, client_ip, require_explicit_role=True)
     elif admin_user is not None:
-        if admin_user.username != payload.username.strip() or not verify_password(payload.password, admin_user.password_hash):
+        if not verify_user_credentials(admin_user.username, admin_user.password_hash, payload.username.strip(), payload.password):
             raise HTTPException(status_code=403, detail="Existing administrator credentials are required")
 
     if admin_user is None:
@@ -307,10 +310,7 @@ async def setup_login(payload: SetupLoginRequest = Body(...)):
     if admin_user is None:
         raise HTTPException(status_code=404, detail="Admin user not initialized")
 
-    if admin_user.username != payload.username:
-        raise HTTPException(status_code=403, detail="Invalid username or password")
-
-    if not verify_password(payload.password, admin_user.password_hash):
+    if not verify_user_credentials(admin_user.username, admin_user.password_hash, payload.username, payload.password):
         raise HTTPException(status_code=403, detail="Invalid username or password")
 
     # 从当前配置中取管理员 key（配置权威来自 api.yaml/app.state.config）

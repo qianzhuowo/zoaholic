@@ -142,12 +142,12 @@ def raise_ip_blocked() -> None:
 
 
 def get_client_ip_from_request_info(default: str | None = None) -> str | None:
-    """从 middleware 初始化的 request_info 中读取 client_ip。"""
+    """优先读取当前 HTTP 来源上下文，兼容仅初始化 request_info 的入口。"""
     try:
-        from core.middleware import request_info
+        from core.middleware import client_ip_ctx, request_info
 
         current_info = request_info.get() or {}
-        client_ip = current_info.get("client_ip")
+        client_ip = client_ip_ctx.get() or current_info.get("client_ip")
         return str(client_ip).strip() if client_ip else default
     except Exception:
         return default

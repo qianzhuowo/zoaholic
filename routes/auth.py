@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from core.jwt_utils import issue_jwt, decode_jwt
 from core.initialization import ensure_initialized, get_admin_user
 from core.auth import verify_admin_api_key
-from core.security import verify_password
+from core.security import MAX_PASSWORD_INPUT_CHARS, verify_user_credentials
 from routes.deps import rate_limit_dependency, get_app
 from db import DISABLE_DATABASE
 
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=6, max_length=256)
+    password: str = Field(..., min_length=6, max_length=MAX_PASSWORD_INPUT_CHARS, strict=True)
 
 
 class LoginResponse(BaseModel):
@@ -72,10 +72,7 @@ async def login(payload: LoginRequest = Body(...)):
     if admin_user is None:
         raise HTTPException(status_code=404, detail="Admin user not initialized. Please visit /setup.")
 
-    if admin_user.username != payload.username:
-        raise HTTPException(status_code=403, detail="Invalid username or password")
-
-    if not verify_password(payload.password, admin_user.password_hash):
+    if not verify_user_credentials(admin_user.username, admin_user.password_hash, payload.username, payload.password):
         raise HTTPException(status_code=403, detail="Invalid username or password")
 
     token = issue_jwt({"sub": admin_user.username, "role": "admin"})

@@ -46,10 +46,21 @@ from db import DISABLE_DATABASE
 # 请求级统计信息上下文
 request_info = contextvars.ContextVar("request_info", default={})
 
+# 修改原因：非 /v1 管理入口（如 /auth/me）不会初始化 request_info，core.auth 的 Key 级 IP
+# 黑名单检查因此拿到 None 并放行，等于该策略只对 /v1 生效。
+# 修改方式：由中间件在分派下游前绑定一份进程内的来源 IP，覆盖所有提前返回的路径。
+# 目的：全局与 Key 级 IP 策略对所有入口使用同一个已解析、不可伪造的来源地址。
+client_ip_ctx: contextvars.ContextVar = contextvars.ContextVar("client_ip", default=None)
+
 # 修改原因：OAuth 回调是浏览器 302 跳转入口，无法携带 API Key，必须保持公开。
 # 修改方式：标准 /v1 鉴权前先匹配公开路径白名单。
 # 目的：让中间件鉴权覆盖所有非方言 /v1 端点的同时，不破坏 OAuth 登录回跳。
 _PUBLIC_V1_PATHS = frozenset({"/v1/oauth/callback"})
+
+
+class _RequestBodyTooLarge(HTTPException):
+    def __init__(self):
+        super().__init__(status_code=413, detail="Request body too large")
 
 
 def get_api_key_from_headers(headers: list) -> Optional[str]:
@@ -58,16 +69,13 @@ def get_api_key_from_headers(headers: list) -> Optional[str]:
     - 优先使用 x-api-key
     - 其次解析 Authorization: Bearer <token>
     """
-    token = None
+    from core.auth import normalize_extracted_token, parse_bearer_authorization
+
     headers_dict = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
-    
-    if headers_dict.get("x-api-key"):
-        token = headers_dict.get("x-api-key")
-    elif headers_dict.get("authorization"):
-        api_split_list = headers_dict.get("authorization").split(" ")
-        if len(api_split_list) > 1:
-            token = api_split_list[1]
-    return token
+    api_key = headers_dict.get("x-api-key")
+    if api_key is not None and api_key.strip():
+        return normalize_extracted_token(api_key)
+    return parse_bearer_authorization(headers_dict.get("authorization"))
 
 
 async def get_api_key(request: Request) -> Optional[str]:
@@ -76,14 +84,7 @@ async def get_api_key(request: Request) -> Optional[str]:
     - 优先使用 x-api-key
     - 其次解析 Authorization: Bearer <token>
     """
-    token = None
-    if request.headers.get("x-api-key"):
-        token = request.headers.get("x-api-key")
-    elif request.headers.get("Authorization"):
-        api_split_list = request.headers.get("Authorization").split(" ")
-        if len(api_split_list) > 1:
-            token = api_split_list[1]
-    return token
+    return get_api_key_from_headers(request.scope.get("headers", []))
 
 
 def should_attempt_unified_request(body: dict) -> bool:
@@ -105,7 +106,7 @@ class StatsMiddleware:
     纯 ASGI 中间件：统一统计 / 鉴权 / 道德审查 / 流式包装。
 
     行为：
-    - 仅对 /v1 开头的请求生效，其它路径直接放行
+    - 对所有 HTTP 请求实际读取的 body 执行大小限制；统计/鉴权仅覆盖 /v1 与方言端点
     - 从 Header 中读取 API Key，没有则 403
     - 根据配置和付费状态决定是否 429（余额不足）
     - 解析请求体，构造 UnifiedRequest，用于：
@@ -119,6 +120,9 @@ class StatsMiddleware:
 
     def __init__(self, app: ASGIApp, debug: Optional[bool] = None):
         self.app = app
+        self.max_request_body_bytes = int(os.getenv("MAX_REQUEST_BODY_BYTES", str(64 * 1024 * 1024)))
+        if self.max_request_body_bytes <= 0:
+            raise ValueError("MAX_REQUEST_BODY_BYTES must be a positive integer")
         if debug is None:
             self.debug = env_bool("DEBUG", False)
         else:
@@ -185,6 +189,7 @@ class StatsMiddleware:
             peer_ip,
             forwarded_for=headers_dict.get("x-forwarded-for"),
             real_ip=headers_dict.get("x-real-ip"),
+            cf_connecting_ip=headers_dict.get("cf-connecting-ip"),
         )
 
     def _normalize_endpoint(self, method: str, path: str) -> str:
@@ -210,14 +215,84 @@ class StatsMiddleware:
                 except HTTPException:
                     await send({"type": "websocket.close", "code": 1008, "reason": "Instance is not initialized"})
                     return
+                client_ip = self._get_client_ip(scope, scope.get("headers", []))
+                if is_global_ip_blocked(scope["app"], client_ip):
+                    await send({"type": "websocket.close", "code": 1008, "reason": "IP is blocked"})
+                    return
             await self.app(scope, receive, send)
             return
 
+        # Enforce at the transport boundary, including management/plugin uploads and
+        # non-JSON requests. Do not buffer or consume bodies a handler never reads.
+        received_bytes = 0
+        exceeded = False
+        response_started = False
+        rejection_sent = False
+        rejection_failed = False
+
+        async def limited_receive() -> Message:
+            nonlocal received_bytes, exceeded
+            if exceeded:
+                raise _RequestBodyTooLarge()
+            message = await receive()
+            if message["type"] == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.max_request_body_bytes:
+                    exceeded = True
+                    raise _RequestBodyTooLarge()
+            return message  # In particular, preserve http.disconnect unchanged.
+
+        async def reject_body() -> None:
+            nonlocal rejection_sent, rejection_failed
+            if not rejection_sent:
+                rejection_sent = True
+                try:
+                    await openai_error_response("Request body too large", 413)(scope, receive, send)
+                except BaseException:
+                    rejection_failed = True
+                    raise
+
+        async def limited_send(message: Message) -> None:
+            nonlocal response_started
+            if exceeded:
+                if response_started:
+                    # HTTP status/headers are irrevocable; abort instead of emitting
+                    # a second response or completing a misleading successful stream.
+                    raise _RequestBodyTooLarge()
+                await reject_body()
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self._handle_http(scope, limited_receive, limited_send)
+        except Exception:
+            if not exceeded or response_started or rejection_failed:
+                raise
+            await reject_body()
+        else:
+            if exceeded:
+                if response_started:
+                    raise _RequestBodyTooLarge()
+                await reject_body()
+
+    async def _handle_http(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # 解析一次来源 IP，并在整个下游生命周期内保持一致（含各类提前返回路径）。
+        client_ip = self._get_client_ip(scope, scope.get("headers", []))
+        client_ip_token = client_ip_ctx.set(client_ip)
+        try:
+            await self._handle_http_dispatch(scope, receive, send, client_ip)
+        finally:
+            client_ip_ctx.reset(client_ip_token)
+
+    async def _handle_http_dispatch(
+        self, scope: Scope, receive: Receive, send: Send, client_ip: str
+    ) -> None:
         # 获取路径
         path = scope.get("path", "")
         method = scope.get("method", "GET")
         headers = scope.get("headers", [])
-        client_ip = self._get_client_ip(scope, headers)
 
         # 获取 app 实例
         app = scope.get("app")
@@ -645,7 +720,11 @@ class StatsMiddleware:
                 # 调用下游应用
                 await self.app(scope, receive_wrapper, send_wrapper)
 
+            except _RequestBodyTooLarge:
+                raise
             except ValidationError as e:
+                if response_started:
+                    raise
                 logger.error(
                     "Invalid request body, errors: %s",
                     e.errors(include_input=False),
@@ -657,6 +736,8 @@ class StatsMiddleware:
                 response = openai_error_response(f"Invalid request body: {error_details}", 422)
                 await response(scope, receive_wrapper, send)
             except Exception as e:
+                if response_started:
+                    raise
                 if self.debug:
                     import traceback
                     traceback.print_exc()

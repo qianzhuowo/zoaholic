@@ -92,6 +92,13 @@ Thumbs.db
 docker-compose-*.yml
 plugins/secret_plugins/
 
+# Plugin private configuration (tenant credentials, bridge tokens, deployment IDs).
+# Clean plugin sources stay tracked; their operator config lives outside the repo.
+*_private.json
+*.private.json
+sap_aicore.json
+*-private-backup-*/
+
 # (If you use alembic locally and don't want it in repo)
 # alembic/
 # alembic.ini

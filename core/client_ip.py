@@ -14,6 +14,8 @@ import os
 from ipaddress import ip_address, ip_network
 from typing import Optional
 
+from core.env import env_bool
+
 # 默认可信代理：回环 + RFC1918/ULA 私网（覆盖本机反代与 Docker 网桥场景）。
 # 公网直连对端永远不可信，其转发头会被忽略。
 DEFAULT_TRUSTED_PROXIES = (
@@ -60,17 +62,25 @@ def _load_trusted_networks() -> tuple[list, bool]:
     return networks, trust_all
 
 
+def _parse_ip(value: Optional[str]) -> Optional[str]:
+    """Accept a single IP literal, not a list, port, CIDR or IPv6 zone ID."""
+    if not value or "%" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    try:
+        return str(ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
 def is_trusted_proxy(peer_ip: Optional[str]) -> bool:
     """判断直连对端是否属于可信代理。"""
-    if not peer_ip:
+    peer = _parse_ip(peer_ip)
+    if peer is None:
         return False
     networks, trust_all = _load_trusted_networks()
     if trust_all:
         return True
-    try:
-        addr = ip_address(peer_ip.strip())
-    except ValueError:
-        return False
+    addr = ip_address(peer)
     return any(addr in net for net in networks)
 
 
@@ -78,27 +88,39 @@ def resolve_client_ip(
     peer_ip: Optional[str],
     forwarded_for: Optional[str] = None,
     real_ip: Optional[str] = None,
+    cf_connecting_ip: Optional[str] = None,
 ) -> str:
     """解析客户端真实 IP。
 
     - 对端不可信：直接返回对端地址，忽略一切转发头（防伪造）。
-    - 对端可信：在 X-Forwarded-For 中从右向左找第一个不可信地址；
-      整条链都可信时取最左值；无 XFF 时回退 X-Real-IP，再回退对端。
+    - CF-Connecting-IP 仅在显式 TRUST_CF_HEADERS 且对端可信时优先使用。
+    - 对端可信：从右向左扫描 X-Forwarded-For，仅跳过配置为可信代理的地址。
+      遇到第一个合法且不可信的地址立即返回，不再检查其左侧的客户端自填内容。
+      在此之前遇到非法跳点则停止，不越过该边界信任左侧地址；回退合法
+      X-Real-IP，再回退对端。整条链均为可信代理时取最左地址。
     """
-    peer = (peer_ip or "").strip()
+    peer = _parse_ip(peer_ip)
 
     if not is_trusted_proxy(peer):
         return peer or "unknown"
 
+    if env_bool("TRUST_CF_HEADERS", False):
+        cf_ip = _parse_ip(cf_connecting_ip)
+        if cf_ip:
+            return cf_ip
+
     if forwarded_for:
-        parts = [p.strip() for p in forwarded_for.split(",") if p.strip()]
-        for addr in reversed(parts):
+        entries = [_parse_ip(part) for part in forwarded_for.split(",")]
+        for addr in reversed(entries):
+            if addr is None:
+                # 右端出现无法解析的条目：链边界不可信，不能跳过它去信任左侧内容。
+                break
             if not is_trusted_proxy(addr):
                 return addr
-        if parts:
-            return parts[0]
+        else:
+            # 整条链都是可信代理，取最左的合法地址。
+            for addr in entries:
+                if addr is not None:
+                    return addr
 
-    if real_ip and real_ip.strip():
-        return real_ip.strip()
-
-    return peer or "unknown"
+    return _parse_ip(real_ip) or peer or "unknown"
