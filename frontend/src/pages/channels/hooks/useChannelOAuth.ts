@@ -66,6 +66,8 @@ export function useChannelOAuth({
   // 修改方式：把 OAuth 账号、导入弹窗、手动回调和交换状态集中放入独立 hook，由 useChannelEditor 组合返回。
   // 目的：在不继续拆分 CRUD、Key、子渠道等逻辑的前提下，降低 useChannelEditor 的体积和职责范围。
   const [oauthAccounts, setOauthAccounts] = useState<Record<string, any>>({});
+  const refreshController = useRef<AbortController | null>(null);
+  const [accountsProvider, setAccountsProvider] = useState('');
   const oauthKeyFocusSnapshotRef = useRef<Record<number, string>>({});
   const [importModalIdx, setImportModalIdx] = useState<number | null>(null);
   const [importToken, setImportToken] = useState('');
@@ -73,6 +75,7 @@ export function useChannelOAuth({
   const [oauthManualState, setOauthManualState] = useState<OAuthManualState | null>(null);
   const [manualUrl, setManualUrl] = useState('');
   const [exchanging, setExchanging] = useState(false);
+  const oauthMessageCleanupRef = useRef<(() => void) | null>(null);
 
   const isOAuthOverlayOpen = importModalIdx !== null || oauthManualState !== null;
   const selectedChannelType = channelTypes.find(c => c.id === (formData?.engine || ''));
@@ -101,17 +104,24 @@ export function useChannelOAuth({
     // 修改方式：请求 /v1/oauth/accounts?provider=当前渠道名，成功后统一归一化 quota 字段。
     // 目的：避免不同 OAuth 渠道之间串读同邮箱账号状态。
     const providerName = (formData?.provider || '').trim();
+    refreshController.current?.abort();
     if (!providerName) {
       setOauthAccounts({});
       return;
     }
+    const controller = new AbortController();
+    refreshController.current = controller;
+    const { signal } = controller;
     try {
-      const res = await apiFetch(`/v1/oauth/accounts?provider=${encodeURIComponent(providerName)}`, { headers: { Authorization: `Bearer ${token}` } });
+      const res = await apiFetch(`/v1/oauth/accounts?provider=${encodeURIComponent(providerName)}`, { signal, headers: { Authorization: `Bearer ${token}` } });
+      if (signal.aborted) return;
       if (!res.ok) {
         setOauthAccounts({});
         return;
       }
       const data = await res.json();
+      if (signal.aborted) return;
+      setAccountsProvider(providerName);
       const normalized = normalizeOAuthAccountStateMap(data);
       setOauthAccounts(normalized);
       // 把 oauth_state 中存在但 formData.api_keys 中不存在的 key 追加到表单
@@ -128,7 +138,7 @@ export function useChannelOAuth({
         });
       }
     } catch {
-      setOauthAccounts({});
+      if (!signal.aborted) setOauthAccounts({});
     }
   }, [token, formData?.provider, setFormData]);
 
@@ -136,12 +146,21 @@ export function useChannelOAuth({
     // 修改原因：OAuth 账号状态只在 OAuth 编辑面板打开时有意义，关闭后继续保留会造成渠道间状态串扰。
     // 修改方式：弹窗打开且当前渠道为 OAuth 引擎时刷新账号；弹窗关闭时清空账号缓存。
     // 目的：保持账号列表随当前 provider 同步，并减少无效状态残留。
+    setAccountsProvider('');
+    setOauthAccounts({});
     if (isModalOpen && isOAuthEngine) {
       void refreshOAuthAccounts();
     } else if (!isModalOpen) {
-      setOauthAccounts({});
+      oauthMessageCleanupRef.current?.();
     }
+    return () => refreshController.current?.abort();
   }, [isModalOpen, isOAuthEngine, refreshOAuthAccounts]);
+
+  useEffect(() => {
+    return () => {
+      oauthMessageCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     // 修改原因：OAuth 面板打开后，已有账号如果缺少标准 quota，需要自动批量补查一次余额。
@@ -149,7 +168,7 @@ export function useChannelOAuth({
     // 目的：让 OAuth Key 行无需用户手动点击余额也能显示后端可得的配额信息。
     if (!isModalOpen || !isOAuthEngine) return;
     const providerName = (formData?.provider || '').trim();
-    if (!providerName) return;
+    if (!providerName || providerName !== accountsProvider) return;
     const targets = Object.entries(oauthAccounts).filter(([, account]) => {
       const accountQuota = getOAuthQuota(account);
       return (
@@ -162,17 +181,14 @@ export function useChannelOAuth({
     });
     if (targets.length === 0) return;
 
-    setOauthAccounts(prev => {
-      const next = { ...prev };
-      for (const [keyId] of targets) {
-        if (next[keyId]) next[keyId] = { ...next[keyId], _quota_loading: true };
-      }
-      return next;
-    });
+    const controller = new AbortController();
+    let cancelled = false;
 
+    // Writing loading flags to oauthAccounts here would cancel this effect's own request.
     apiFetch('/v1/channels/balance', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      signal: controller.signal,
       body: JSON.stringify({
         provider: formData?.provider,
         engine: formData?.engine,
@@ -183,51 +199,59 @@ export function useChannelOAuth({
     })
       .then(async res => {
         if (res.ok) return await res.json();
-        try {
-          const errBody = await res.json();
-          toastWarning(errBody?.error || `HTTP ${res.status}`);
-        } catch { /* ignore */ }
+        if (!cancelled) {
+          try {
+            const errBody = await res.json();
+            if (!cancelled) toastWarning(errBody?.error || `HTTP ${res.status}`);
+          } catch { /* ignore */ }
+        }
         return null;
       })
       .then(data => {
+        if (cancelled) return;
         setOauthAccounts(prev => {
           const next = { ...prev };
           const perAccount = data?.results || {};
           for (const [keyId] of targets) {
             const current = next[keyId];
             if (!current) continue;
-            const { _quota_loading: _unusedLoading, ...accountWithoutLoading } = current;
             const result = perAccount[keyId] || data;
             if (result && typeof result === 'object') {
               const quotaResult = getQuotaFromSource(result);
               const hasQuota = quotaResult?.quota_inner != null || quotaResult?.quota_outer != null;
               next[keyId] = {
-                ...accountWithoutLoading,
+                ...current,
                 ...(quotaResult?.quota_inner != null ? { quota_inner: quotaResult.quota_inner } : {}),
                 ...(quotaResult?.quota_outer != null ? { quota_outer: quotaResult.quota_outer } : {}),
                 ...(result.raw ? { quota_raw: result.raw } : {}),
                 _quota_unavailable: !hasQuota,
               };
             } else {
-              next[keyId] = { ...accountWithoutLoading, _quota_unavailable: true };
+              next[keyId] = { ...current, _quota_unavailable: true };
             }
           }
           return next;
         });
       })
       .catch(() => {
+        if (cancelled) return;
         setOauthAccounts(prev => {
           const next = { ...prev };
           for (const [keyId] of targets) {
             const current = next[keyId];
             if (!current) continue;
-            const { _quota_loading: _unusedLoading, ...accountWithoutLoading } = current;
-            next[keyId] = { ...accountWithoutLoading, _quota_unavailable: true };
+            next[keyId] = { ...current, _quota_unavailable: true };
           }
           return next;
         });
       });
-  }, [isModalOpen, isOAuthEngine, oauthAccounts, token, formData?.provider]);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isModalOpen, isOAuthEngine, oauthAccounts, accountsProvider, token, formData?.provider,
+    formData?.engine, formData?.base_url, formData?.preferences]);
 
   const handleOAuthKeyFocus = (idx: number, keyStr: string) => {
     oauthKeyFocusSnapshotRef.current[idx] = keyStr;
@@ -330,30 +354,58 @@ export function useChannelOAuth({
         return;
       }
       const { auth_url, state, mode } = await res.json();
-      const authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
-      if (!authWindow) {
-        toastError('无法打开弹出窗口，请允许弹窗后重试');
+      if (typeof state !== 'string' || !state) {
+        toastError('授权状态无效，请重试', '发起登录失败');
         return;
       }
+      const expectedOrigin = window.location.origin;
       if (mode === 'manual') {
+        const authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+        if (!authWindow) {
+          toastError('无法打开弹出窗口，请允许弹窗后重试');
+          return;
+        }
         setOauthManualState({ idx, state, provider: providerName });
         setManualUrl('');
         return;
       }
+      oauthMessageCleanupRef.current?.();
+      let authWindow: Window | null = null;
       let timeoutId: number | undefined;
-      const handler = (event: MessageEvent) => {
-        if (event.data?.type !== 'oauth_callback_success') return;
-        if (event.data?.state && event.data.state !== state) return;
-        if (event.data?.provider && event.data.provider !== providerName) return;
+      const cleanup = () => {
         window.removeEventListener('message', handler);
-        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-        const keyId = event.data.key_id;
+        if (timeoutId !== undefined) {
+          window.clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        if (oauthMessageCleanupRef.current === cleanup) {
+          oauthMessageCleanupRef.current = null;
+        }
+      };
+      // ⚠️ 高风险边界：窗口消息处理前必须严格核对预期 origin、授权窗口引用及非空 state/provider，切勿改为可选校验。
+      const handler = (event: MessageEvent) => {
+        if (event.origin !== expectedOrigin) return;
+        if (event.source !== authWindow) return;
+        if (!authWindow) return;
+        if (!event.data || typeof event.data !== 'object') return;
+        if (event.data.type !== 'oauth_callback_success') return;
+        if (event.data.state !== state) return;
+        if (event.data.provider !== providerName) return;
+        cleanup();
+        const keyId = typeof event.data.key_id === 'string' ? event.data.key_id : '';
         if (keyId && !event.data.already_exists) updateKeyAtIndex(idx, keyId);
         void refreshOAuthAccounts();
         if (!authWindow.closed) authWindow.close();
       };
+      oauthMessageCleanupRef.current = cleanup;
       window.addEventListener('message', handler);
-      timeoutId = window.setTimeout(() => window.removeEventListener('message', handler), 300000);
+      authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+      if (!authWindow) {
+        cleanup();
+        toastError('无法打开弹出窗口，请允许弹窗后重试');
+        return;
+      }
+      timeoutId = window.setTimeout(cleanup, 300000);
     } catch (e) {
       toastError(e instanceof Error ? e.message : String(e), '登录出错');
     }

@@ -10,7 +10,7 @@ import os
 _DEFAULT_ITERATIONS = 120_000
 _MIN_ITERATIONS = 1
 _MAX_ITERATIONS = 2_000_000
-MAX_PASSWORD_INPUT_CHARS = 4096
+MAX_PASSWORD_INPUT_CHARS = 256
 _DUMMY_PASSWORD_HASH = (
     f"pbkdf2_sha256${_DEFAULT_ITERATIONS}$"
     f"{base64.b64encode(b'zoaholic-dummy-salt').decode('ascii')}$"
@@ -23,8 +23,8 @@ def hash_password(password: str, *, iterations: int = _DEFAULT_ITERATIONS) -> st
         raise ValueError("password must be a string")
     if len(password) > MAX_PASSWORD_INPUT_CHARS:
         raise ValueError(f"password must be at most {MAX_PASSWORD_INPUT_CHARS} characters")
-    if isinstance(iterations, bool) or not isinstance(iterations, int) or not (_MIN_ITERATIONS <= iterations <= _MAX_ITERATIONS):
-        raise ValueError("iterations must be an integer between 1 and 2000000")
+    if type(iterations) is not int or not _MIN_ITERATIONS <= iterations <= _MAX_ITERATIONS:
+        raise ValueError(f"iterations must be an integer between {_MIN_ITERATIONS} and {_MAX_ITERATIONS}")
     password_bytes = password.encode("utf-8")
 
     salt = os.urandom(16)
@@ -66,11 +66,7 @@ def verify_user_credentials(
     candidate_username: str,
     candidate_password: str,
 ) -> bool:
-    """Always verify the password, even on a username mismatch, to reduce timing differences.
-
-    This is not a constant-time login: malformed inputs and stored hash parameters
-    can still affect duration. Missing hashes use a bounded dummy PBKDF2 hash.
-    """
+    """即使用户名不匹配也校验密码，避免直接根据用户名提前返回。"""
     target_hash = password_hash if isinstance(password_hash, str) and password_hash else _DUMMY_PASSWORD_HASH
     password_ok = verify_password(candidate_password, target_hash)
     if not isinstance(expected_username, str) or not isinstance(candidate_username, str) or not password_hash:

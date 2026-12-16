@@ -30,7 +30,7 @@ from ..json_utils import json_loads, json_dumps_text
 from ..response_context import mark_adapter_metrics_managed, mark_content_start, merge_usage
 from ..stream_utils import aiter_decoded_lines
 from ..stream_errors import extract_stream_error, record_stream_failure
-from ..usage import extract_cache_usage
+from ..usage import RESPONSES_TERMINAL_EVENTS, build_openai_usage, normalize_responses_usage
 
 
 # ============================================================
@@ -141,16 +141,26 @@ async def get_responses_payload(request, engine, provider, api_key=None):
                     instructions_list.append(content or "")
                 continue
 
+        # tool result -> function_call_output（顶层 item）
+        if role == "tool" or tool_call_id:
+            from .openai_channel import serialize_tool_message_content
+            input_items.append({
+                "type": "function_call_output",
+                "call_id": tool_call_id or msg.name or "call_0",
+                "output": serialize_tool_message_content(content),
+            })
+            continue
+
         # content(list) -> message(content=[input_text/input_image...])
         if isinstance(content, list):
             content_items = []
             for item in content:
-                if getattr(item, "type", None) == "text":
-                    content_items.append(format_text_item(item.text, role))
+                if getattr(item, "type", None) in ("text", "input_text", "output_text", "summary_text"):
+                    content_items.append(format_text_item(item.text if item.text is not None else "", role))
                 elif getattr(item, "type", None) == "image_url" and provider.get("image", True):
                     image_item = await format_input_image(item.image_url.url)
                     content_items.append(image_item)
-                elif getattr(item, "type", None) == "file":
+                elif getattr(item, "type", None) == "file" and item.file is not None:
                     if getattr(item.file, "url", None) and item.file.url.startswith("data:image/"):
                         image_item = await format_input_image(item.file.url)
                         content_items.append(image_item)
@@ -173,33 +183,24 @@ async def get_responses_payload(request, engine, provider, api_key=None):
                         content_items.append(file_item)
             if content_items:
                 input_items.append({"type": "message", "role": role, "content": content_items})
-
-        # tool result -> function_call_output（顶层 item）
-        elif tool_call_id:
-            input_items.append({
-                "type": "function_call_output",
-                "call_id": tool_call_id,
-                "output": content or "",
-            })
-
         else:
-            # 文本消息
-            if content or role == "assistant":
+            # 文本消息（当存在 tool_calls 且无文本内容时，避免生成空 assistant 文本块）
+            if content or (role == "assistant" and not tool_calls):
                 input_items.append({
                     "type": "message",
                     "role": role,
                     "content": [format_text_item(content or "", role)],
                 })
 
-            # tool_calls -> function_call（顶层 item）
-            if tool_calls:
-                for tool_call in tool_calls:
-                    input_items.append({
-                        "type": "function_call",
-                        "call_id": tool_call.id,
-                        "name": tool_call.function.name,
-                        "arguments": tool_call.function.arguments,
-                    })
+        # tool_calls -> function_call（顶层 item，兼容列表 content 与字符串 content）
+        if tool_calls:
+            for tool_call in tool_calls:
+                input_items.append({
+                    "type": "function_call",
+                    "call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "arguments": tool_call.function.arguments,
+                })
 
     # 构建 payload
     payload = {
@@ -391,15 +392,7 @@ async def fetch_responses_response(client, url, headers, payload, model, timeout
     # 将 Responses API 响应转换为 Chat Completions 格式
     converted = await convert_responses_to_chat_completions(response_json, model)
     mark_adapter_metrics_managed()
-    usage = converted.get("usage") or {}
-    raw_usage = response_json.get("usage") or {}
-    # 转换后的 usage 不保留 input_tokens_details，因此缓存字段要从 Responses API 原始 usage 中提取。
-    merge_usage(
-        prompt_tokens=usage.get("prompt_tokens", 0),
-        completion_tokens=usage.get("completion_tokens", 0),
-        total_tokens=usage.get("total_tokens", 0),
-        **extract_cache_usage(raw_usage),
-    )
+    merge_usage(**normalize_responses_usage(response_json.get("usage")))
     if safe_get(converted, "choices", 0, "message", "content", default=None):
         mark_content_start()
     yield converted
@@ -508,17 +501,7 @@ async def convert_responses_to_chat_completions(response: dict, model: str) -> d
     # 添加 usage
     usage = response.get("usage", {})
     if usage:
-        # Responses 非流式转换为 Chat Completions 时保留 input_tokens_details.cached_tokens。
-        cache_usage = extract_cache_usage(usage)
-        result["usage"] = {
-            "prompt_tokens": usage.get("input_tokens", 0),
-            "completion_tokens": usage.get("output_tokens", 0),
-            "total_tokens": usage.get("total_tokens", 0)
-        }
-        if cache_usage["cached_tokens"] > 0:
-            result["usage"]["prompt_tokens_details"] = {"cached_tokens": cache_usage["cached_tokens"]}
-        if cache_usage["cache_creation_tokens"] > 0:
-            result["usage"]["cache_creation_tokens"] = cache_usage["cache_creation_tokens"]
+        result["usage"] = build_openai_usage(**normalize_responses_usage(usage))
 
     return result
 
@@ -555,18 +538,14 @@ async def _responses_events_to_sse(events, model):
     - response.output_text.delta
     - response.reasoning_summary_text.delta
     - response.output_text.done
-    - response.completed
+    - response.completed / response.incomplete
     """
     timestamp = int(datetime.timestamp(datetime.now()))
     random.seed(timestamp)
     random_str = ''.join(random.choices(string.ascii_letters + string.digits, k=29))
 
     mark_adapter_metrics_managed()
-    input_tokens = 0
-    output_tokens = 0
-    # Responses API 的缓存字段只在 completed 事件 usage 中出现，先暂存再写入 current_info。
-    cached_tokens = 0
-    cache_creation_tokens = 0
+    final_usage = None
     has_sent_role = False
     has_sent_content = False  # 追踪是否已发送任何内容
     # 修改原因：Responses API 的参数 delta 可能在多个工具调用之间并行出现，旧实现没有记录 call_id 到 index 的关系。
@@ -773,23 +752,11 @@ async def _responses_events_to_sse(events, model):
                     yield sse_string
                     has_sent_content = True
 
-        # response completed -> 提取 usage，同时确保发送 stop
-        elif event_type == "response.completed":
-            response_data = data.get("response", {})
-            usage = response_data.get("usage", {})
-            input_tokens = usage.get("input_tokens", 0)
-            output_tokens = usage.get("output_tokens", 0)
-            # completed 事件携带 input_tokens_details.cached_tokens，需要在转换为 Chat SSE 前保存。
-            _cache_usage = extract_cache_usage(usage)
-            cached_tokens = _cache_usage["cached_tokens"] or cached_tokens
-            cache_creation_tokens = _cache_usage["cache_creation_tokens"] or cache_creation_tokens
-            merge_usage(
-                prompt_tokens=input_tokens,
-                completion_tokens=output_tokens,
-                total_tokens=input_tokens + output_tokens,
-                cached_tokens=cached_tokens,
-                cache_creation_tokens=cache_creation_tokens,
-            )
+        elif event_type in RESPONSES_TERMINAL_EVENTS:
+            response_data = data.get("response") or {}
+            final_usage = normalize_responses_usage(response_data.get("usage"))
+            # 先入账再发送结束帧，避免客户端收到结束帧后立即断开导致漏记。
+            merge_usage(**final_usage)
 
             # 如果还没发送 stop，在这里发送
             if has_sent_content:
@@ -797,39 +764,33 @@ async def _responses_events_to_sse(events, model):
                 # 修改方式：只要本轮发送过工具调用，就把最终 finish_reason 改为 tool_calls。
                 # 目的：让 OpenAI 兼容客户端按工具调用结束状态继续执行工具。
                 stop_reason = "tool_calls" if has_sent_tool_calls else "stop"
+                if event_type == "response.incomplete":
+                    reason = (response_data.get("incomplete_details") or {}).get("reason")
+                    stop_reason = "content_filter" if reason == "content_filter" else "length"
                 sse_string = await generate_sse_response(
                     timestamp, model, stop=stop_reason
                 )
                 yield sse_string
 
-            # 修改原因：response.completed 是 Responses 协议的终止事件。SSE 传输下服务端随后会发 [DONE] 关闭流，
-            # 修改方式：处理完 completed 后立即中断事件消费。
-            # 目的：WebSocket 传输下连接保持打开等待下一个 response.create，不会再来事件帧；
-            #       若不中断，客户端会空等到超时，且占用连接无法复用。SSE 下后续只有 [DONE]，行为等价。
+            # WebSocket 终止事件后连接保持打开，不能再等待下一帧。
             break
 
-    # 发送 usage 信息
-    if input_tokens or output_tokens:
-        sse_string = await generate_sse_response(
-            timestamp, model,
-            total_tokens=input_tokens + output_tokens,
-            prompt_tokens=input_tokens,
-            completion_tokens=output_tokens,
-            # Responses API 的缓存字段在 completed 事件中暂存，最终 Chat SSE usage chunk 需要一并输出。
-            cached_tokens=cached_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-        )
-        yield sse_string
+    if final_usage and final_usage["total_tokens"]:
+        yield await generate_sse_response(timestamp, model, **final_usage)
 
     yield "data: [DONE]" + end_of_line
 
 
 async def fetch_responses_stream(client, url, headers, payload, model, timeout):
     """处理 Responses API 的流式响应（HTTP SSE 传输）"""
+    from ..response import release_stream_request_buffer
     json_payload = await asyncio.to_thread(json_dumps_text, payload)
+    payload = None
 
     async with client.stream('POST', url, headers=headers, content=json_payload, timeout=timeout) as response:
+        json_payload = None
         error_message = await check_response(response, "fetch_responses_stream")
+        release_stream_request_buffer(response)
         if error_message:
             yield error_message
             return
@@ -919,7 +880,7 @@ def responses_stream_classifier(event):
         return item.get("type") in {"message", "reasoning"} and not (item.get("content") or item.get("summary"))
     if kind in {"response.content_part.added", "response.reasoning_summary_part.added"}:
         return not (event.get("part") or {}).get("text")
-    if kind in {"response.completed", "response.incomplete"}:
+    if kind in RESPONSES_TERMINAL_EVENTS:
         return not (event.get("response") or {}).get("output")
     if kind.startswith("response."):
         return False

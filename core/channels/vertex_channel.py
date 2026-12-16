@@ -36,7 +36,7 @@ from ..stream_utils import aiter_decoded_lines
 from ..usage import extract_cache_usage
 from ..file_utils import extract_base64_data
 from .claude_channel import gpt2claude_tools_json, fetch_claude_response_stream, claude_stream_classifier
-from core.oauth.base import OAuthProvider
+from core.oauth.base import OAuthProvider, read_env_proxy, resolve_oauth_provider_context
 
 
 # ============================================================
@@ -172,29 +172,13 @@ def create_jwt(client_email, private_key):
 
 
 def _extract_vertex_proxy_from_config(config: dict | None) -> str | None:
-    """优先从运行时配置中的 Vertex 渠道或全局 preferences 提取代理，兜底读取环境变量。"""
-    if isinstance(config, dict):
-        providers = config.get("providers")
-        if not isinstance(providers, list):
-            api_cfg = config.get("api_config") if isinstance(config.get("api_config"), dict) else {}
-            providers = api_cfg.get("providers") if isinstance(api_cfg.get("providers"), list) else []
-        for p in providers:
-            if not isinstance(p, dict):
-                continue
-            eng = str(p.get("engine") or "").strip()
-            if eng in ("vertex-gemini", "vertex-claude"):
-                p_proxy = safe_get(p, "preferences", "proxy", default=None) or p.get("proxy")
-                if isinstance(p_proxy, str) and p_proxy.strip():
-                    return p_proxy.strip()
-        g_proxy = safe_get(config, "preferences", "proxy", default=None)
-        if isinstance(g_proxy, str) and g_proxy.strip():
-            return g_proxy.strip()
-    return (
-        os.environ.get("HTTPS_PROXY")
-        or os.environ.get("https_proxy")
-        or os.environ.get("HTTP_PROXY")
-        or os.environ.get("http_proxy")
+    """按当前目标 Vertex 渠道配置提取代理，回退全局 preferences.proxy 与环境变量，不跨渠道借用。"""
+    _, proxy_url = resolve_oauth_provider_context(
+        config,
+        engines=("vertex-gemini", "vertex-claude"),
+        include_env_proxy=True,
     )
+    return proxy_url
 
 
 async def get_access_token(client_email, private_key, proxy_url: str | None = None):
@@ -359,7 +343,11 @@ def _is_vertex_express_key(api_key: str | None) -> bool:
     return False
 
 
-async def extract_vertex_express_project_id(api_key: str, base_url: str = "https://aiplatform.googleapis.com") -> tuple[str, str]:
+async def extract_vertex_express_project_id(
+    api_key: str,
+    base_url: str = "https://aiplatform.googleapis.com",
+    proxy_url: str | None = None,
+) -> tuple[str, str]:
     """Parse or probe (project_id, actual_key) for a Vertex Express key (AQ.xxx)."""
     raw = (api_key or "").strip()
     for sep in ("|", ":"):
@@ -374,9 +362,9 @@ async def extract_vertex_express_project_id(api_key: str, base_url: str = "https
         return _express_project_id_cache[cache_key], actual_key
 
     probe_url = f"{api_root}/v1/publishers/google/models/gemini-2.0-flash:generateContent?key={actual_key}"
-    proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+    effective_proxy = (proxy_url.strip() if isinstance(proxy_url, str) and proxy_url.strip() else None) or read_env_proxy()
     try:
-        async with httpx.AsyncClient(proxy=proxy_url, timeout=15.0) as client:
+        async with httpx.AsyncClient(proxy=effective_proxy, timeout=15.0) as client:
             resp = await client.post(probe_url, headers={"Content-Type": "application/json"}, content="{}")
             if resp.status_code in (400, 403, 404):
                 err_msg = ""
@@ -402,10 +390,15 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
     if isinstance(api_key, str) and api_key.strip().startswith("AIza"):
         raise ValueError("AI Studio API Key (AIza...) is not supported in vertex-gemini channel")
     is_express = _is_vertex_express_key(api_key)
+    provider_proxy = _extract_vertex_proxy_from_config(provider)
     if api_key and not is_express and not (provider.get("client_email") and provider.get("private_key")):
         headers['Authorization'] = f"Bearer {api_key}"
     elif provider.get("client_email") and provider.get("private_key"):
-        access_token = await get_access_token(provider['client_email'], provider['private_key'])
+        access_token = await get_access_token(
+            provider['client_email'],
+            provider['private_key'],
+            proxy_url=provider_proxy,
+        )
         headers['Authorization'] = f"Bearer {access_token}"
     project_id = _get_vertex_project_id(provider)
 
@@ -428,7 +421,11 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
         url = f"{vertex_base_url}/projects/{project_id}/locations/{loc_val}/publishers/google/models/{original_model}:{gemini_stream}"
     elif is_express:
         headers.pop("Authorization", None)
-        exp_pid, actual_key = await extract_vertex_express_project_id(api_key, vertex_base_url)
+        exp_pid, actual_key = await extract_vertex_express_project_id(
+            api_key,
+            vertex_base_url,
+            proxy_url=provider_proxy,
+        )
         effective_pid = project_id or exp_pid
         sse_suffix = "&alt=sse" if request.stream else ""
         if effective_pid:
@@ -450,16 +447,17 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
     tool_call_name_map = {}
     pending_fc_names = []
     seen_non_system = False
-    request_messages = copy.deepcopy(request.messages)
+    request_messages = request.messages
     for msg in request_messages:
-        if msg.role == "assistant":
-            msg.role = "model"
-        elif msg.role in ("system", "developer"):
+        msg_role = msg.role
+        if msg_role == "assistant":
+            msg_role = "model"
+        elif msg_role in ("system", "developer"):
             if seen_non_system:
-                msg.role = "user"
+                msg_role = "user"
             else:
-                msg.role = "system"
-        if msg.role != "system":
+                msg_role = "system"
+        if msg_role != "system":
             seen_non_system = True
         content = []
         # 修改原因：Gemini 3.7+ 要求多轮对话中 functionCall parts 携带 thoughtSignature，缺失会 400。
@@ -516,7 +514,7 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
         elif msg.content:
             content.append({"text": msg.content})
 
-        if msg.role == "model" and msg.tool_calls:
+        if msg_role == "model" and msg.tool_calls:
             # 修改原因：工具调用可能与思维链/文本共存于同一 model 回合。
             # 修改方式：functionCall 追加到已有 content parts 之后，不再要求 content 为空，arguments 解析失败降级为空对象。
             # 目的：保留全部 parts，避免 functionCall 丢失导致后续 functionResponse 无对应调用。
@@ -534,15 +532,9 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
                 if getattr(tool_call, "id", None):
                     tool_call_name_map[tool_call.id] = tool_call.function.name
                 pending_fc_names.append(tool_call.function.name)
-                # thoughtSignature：优先从 tool_call.extra_content 取，首个 FC 兜底用消息级签名
-                _ec_google = (getattr(tool_call, "extra_content", {}) or {}).get("google", {}) or {}
-                sig = (
-                    _ec_google.get("thoughtSignature")
-                    or _ec_google.get("thought_signature")
-                    or _ec_google.get("signature")
-                    or getattr(tool_call, "thoughtSignature", None)
-                    or getattr(tool_call, "thought_signature", None)
-                )
+                # thoughtSignature：优先从 tool_call 的 extra_content / id(__thought__) 提取，首个 FC 兜底用消息级签名
+                from .gemini_channel import extract_tool_call_signature
+                sig = extract_tool_call_signature(tool_call)
                 if not sig and i == 0:
                     sig = msg_signature or "skip_thought_signature_validator"
                 if sig:
@@ -555,7 +547,7 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
                     "parts": content
                 }
             )
-        elif msg.role == "tool":
+        elif msg_role == "tool":
             if msg.tool_call_id and msg.tool_call_id in tool_call_name_map:
                 function_call_name = tool_call_name_map[msg.tool_call_id]
             elif msg.name:
@@ -588,12 +580,12 @@ async def get_vertex_gemini_payload(request, engine, provider, api_key=None):
                         "parts": [fr_part]
                     }
                 )
-        elif msg.role != "system" and content:
+        elif msg_role != "system" and content:
             # 无 tool_calls 时若有残余签名，附到最后一个 part
             if msg_signature:
                 content[-1]["thoughtSignature"] = msg_signature
-            messages.append({"role": msg.role, "parts": content})
-        elif msg.role == "system" and content:
+            messages.append({"role": msg_role, "parts": content})
+        elif msg_role == "system" and content:
             sys_txt = "".join([p.get("text", "") for p in content if "text" in p])
             if sys_txt:
                 system_prompt = f"{system_prompt}\n\n{sys_txt}" if system_prompt else sys_txt
@@ -775,9 +767,13 @@ async def get_vertex_claude_payload(request, engine, provider, api_key=None):
         headers['Authorization'] = f"Bearer {api_key}"
     elif provider.get("client_email") and provider.get("private_key"):
         # 修改原因：仍需兼容 yaml 中直接配置服务账号 client_email/private_key 的传统路径。
-        # 修改方式：保留现有 JWT 换取 access_token 的逻辑，并写入 Authorization Bearer 头。
-        # 目的：新增 OAuth 支持时不破坏已有 Vertex AI 配置。
-        access_token = await get_access_token(provider['client_email'], provider['private_key'])
+        # 修改方式：保留现有 JWT 换取 access_token 的逻辑，并透传当前渠道代理写入 Authorization Bearer 头。
+        # 目的：新增 OAuth 支持时不破坏已有 Vertex AI 配置，同时避免换取 token 时绕过渠道代理。
+        access_token = await get_access_token(
+            provider['client_email'],
+            provider['private_key'],
+            proxy_url=_extract_vertex_proxy_from_config(provider),
+        )
         headers['Authorization'] = f"Bearer {access_token}"
     project_id = _get_vertex_project_id(provider)
 
@@ -1163,11 +1159,15 @@ async def fetch_vertex_claude_response(client, url, headers, payload, model, tim
 async def fetch_vertex_claude_response_stream(client, url, headers, payload, model, timeout):
     """处理 Vertex Claude 流式响应"""
     from ..log_config import logger
+    from ..response import release_stream_request_buffer
     
     timestamp = int(datetime.timestamp(datetime.now()))
     json_payload = await asyncio.to_thread(json_dumps_text, payload)
+    payload = None
     async with client.stream('POST', url, headers=headers, content=json_payload, timeout=timeout) as response:
+        json_payload = None
         error_message = await check_response(response, "fetch_vertex_claude_response_stream")
+        release_stream_request_buffer(response)
         if error_message:
             yield error_message
             return
@@ -1383,10 +1383,15 @@ async def get_vertex_gemini_passthrough_meta(request, engine, provider, api_key=
         raise ValueError("AI Studio API Key (AIza...) is not supported in vertex-gemini channel")
     headers = {"Content-Type": "application/json"}
     is_express = _is_vertex_express_key(api_key)
+    provider_proxy = _extract_vertex_proxy_from_config(provider)
     if api_key and not is_express and not (provider.get("client_email") and provider.get("private_key")):
         headers["Authorization"] = f"Bearer {api_key}"
     elif provider.get("client_email") and provider.get("private_key"):
-        access_token = await get_access_token(provider["client_email"], provider["private_key"])
+        access_token = await get_access_token(
+            provider["client_email"],
+            provider["private_key"],
+            proxy_url=provider_proxy,
+        )
         headers["Authorization"] = f"Bearer {access_token}"
     project_id = _get_vertex_project_id(provider)
     gemini_stream = "streamGenerateContent" if request.stream else "generateContent"
@@ -1398,7 +1403,11 @@ async def get_vertex_gemini_passthrough_meta(request, engine, provider, api_key=
         url = vertex_base_url[:-1].rstrip("/")
     elif is_express:
         headers.pop("Authorization", None)
-        exp_pid, actual_key = await extract_vertex_express_project_id(api_key, vertex_base_url)
+        exp_pid, actual_key = await extract_vertex_express_project_id(
+            api_key,
+            vertex_base_url,
+            proxy_url=provider_proxy,
+        )
         effective_pid = project_id or exp_pid
         sse_suffix = "&alt=sse" if request.stream else ""
         if effective_pid:

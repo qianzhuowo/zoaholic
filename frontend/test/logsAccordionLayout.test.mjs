@@ -1,28 +1,49 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
+import { build } from 'esbuild';
 
-// 修改原因：日志详情展开区按数据流方向分为请求链路（用户→上游）和响应链路（上游→用户）两段手风琴。
-// 修改方式：直接读取 Logs.tsx 源码，断言展开区保留请求/响应两个分组和七个数据手风琴。
-// 目的：防止后续调整日志详情时把展开内容塞回单一长列表。
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const frontendRoot = path.resolve(__dirname, '..');
-const source = readFileSync(path.resolve(frontendRoot, 'src/pages/Logs.tsx'), 'utf8');
-
-const start = source.indexOf('按数据流方向分组');
-assert.notEqual(start, -1, '日志详情应保留按数据流方向分组的展开区');
-const detailSection = source.slice(start, start + 3000);
-
-assert.match(detailSection, /请求 →/, '展开区应保留请求链路分组');
-assert.match(detailSection, /← 响应/, '展开区应保留响应链路分组');
-assert.match(detailSection, /<JsonAccordion title="客户端请求头" data=\{detailLog\.request_headers\}/, '请求链路应包含客户端请求头');
-assert.match(detailSection, /<BodyAccordion title="客户端请求体" data=\{detailLog\.request_body\}/, '请求链路应包含客户端请求体');
-assert.match(detailSection, /<JsonAccordion title="上游请求头" data=\{detailLog\.upstream_request_headers\}/, '请求链路应包含上游请求头');
-assert.match(detailSection, /<BodyAccordion title="上游请求体" data=\{detailLog\.upstream_request_body\}/, '请求链路应包含上游请求体');
-assert.match(detailSection, /<JsonAccordion title="上游响应头" data=\{detailLog\.upstream_response_headers\}/, '响应链路应包含上游响应头');
-assert.match(detailSection, /<BodyAccordion title="上游响应体" data=\{detailLog\.upstream_response_body\}/, '响应链路应包含上游响应体');
-assert.match(detailSection, /<BodyAccordion title="客户端响应体" data=\{detailLog\.response_body\}/, '响应链路应包含客户端响应体');
-
-console.log('logs accordion layout regression passed');
-process.exit(0);
+// Render the actual component so tests cover field order, default disclosure and safe content.
+const { outputFiles } = await build({
+  stdin: {
+    // Collapsed fields do not render their contents. Exercise the body renderer separately in this test bundle.
+    loader: 'tsx',
+    contents: `${readFileSync(new URL('../src/pages/logs/PayloadView.tsx', import.meta.url), 'utf8')}
+      import { renderToStaticMarkup } from 'react-dom/server.browser';
+      export const render = log => renderToStaticMarkup(<PayloadView log={log} />);
+      export const retry = log => renderToStaticMarkup(<RetryPath log={log} />);
+      export const body = (data, variant) => renderToStaticMarkup(
+        <Parsed data={data} headers={false} parsed={parsePayload(data, variant)} />);`,
+    resolveDir: fileURLToPath(new URL('../src/pages/logs/', import.meta.url)),
+  },
+  bundle: true, write: false, platform: 'node', format: 'esm', jsx: 'automatic',
+  define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.css': 'empty' },
+});
+const { render, retry, body } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
+const log = {
+  request_body: JSON.stringify({ messages: [{ role: 'user', content: '**问题** ![远程图片](https://example.invalid/test)' }] }),
+  response_body: JSON.stringify({ choices: [{ message: { content: '## 回答\n\n| a | b |\n|---|---|\n| 1 | 2 |' } }] }),
+  request_headers: '{"x-hidden":"closed-header"}', upstream_request_headers: '{}',
+  upstream_request_body: '{"model":"hidden-model"}', upstream_response_headers: '{}', upstream_response_body: 'closed-body',
+};
+const html = render(log);
+const buttons = [...html.matchAll(/<button class="lg-handle" aria-expanded="(true|false)"[^>]*>[\s\S]*?<span>([^<]+)<\/span>/g)];
+assert.deepEqual(buttons.map(([, , label]) => label), [
+  '客户端请求头', '客户端请求体', '上游请求头', '上游请求体', '上游响应头', '上游响应体', '客户端响应体',
+]);
+assert.ok(buttons.every(([, open]) => open === 'false'));
+assert.equal((html.match(/channel-plane-outline/g) || []).length, 7);
+assert.doesNotMatch(html, /lg-inside|问题|回答|closed-header|hidden-model|closed-body|<img|<details/);
+assert.match(render({}), /没有可用/);
+const request = body(log.request_body, 'request');
+assert.match(request, /<strong>问题<\/strong>/);
+assert.doesNotMatch(request, /<img|example\.invalid/);
+assert.match(body(log.response_body, 'response'), /<table>/);
+assert.match(body('incomplete {', 'request'), /incomplete/);
+const path = retry({ retry_path: '[{"provider":"alpha","status_code":429}]', success: true, provider: 'beta', provider_key_index: 0 });
+assert.match(path, /alpha[\s\S]*旧日志未记录 Key 编号[\s\S]*beta[\s\S]*Key #1/);
+const numbered = retry({ retry_path: '[{"provider":"alpha","provider_key_index":0,"status_code":429},{"provider":"beta","provider_key_index":null}]',
+  success: true, provider: 'gamma', provider_key_index: 1 });
+assert.match(numbered, /alpha[\s\S]*Key #1[\s\S]*beta[\s\S]*无可用 Key 编号[\s\S]*gamma[\s\S]*Key #2/);
+assert.doesNotMatch(numbered, /旧日志/);

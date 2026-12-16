@@ -113,18 +113,40 @@ def make_case(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("priorities", [[0, 1, 2, 3], [0, 0, 1, 1], [0, 0], [None, None]])
+@pytest.mark.parametrize("priorities", [[None], [None, None], [0, 1, 2, 3], [0, 0, 1, 1], [0, 0]])
 async def test_all_channels_limited_terminate_and_record_failure(make_case, priorities):
     providers = [provider(f"p{i}", p) for i, p in enumerate(priorities)]
     pools = {p["provider"]: Pool(limited=True) for p in providers}
     case = make_case(providers, pools)
     response = await asyncio.wait_for(case.handler.request_model(request(), 0, None), 1)
-    assert response.status_code >= 400
+    assert response.status_code == 503
     assert "rate limited" in json.loads(response.body)["error"]["message"]
     assert case.attempts == []
     assert len(case.stats) == 1
+    assert case.stats[0]["status_code"] == 503
     assert case.info["success"] is False
-    assert sum(len(p.checked_models) for p in pools.values()) <= 100
+    if all(p is None for p in priorities):
+        assert sum(len(p.checked_models) for p in pools.values()) == len(providers)
+    else:
+        assert sum(len(p.checked_models) for p in pools.values()) <= 100
+
+
+@pytest.mark.asyncio
+async def test_real_upstream_error_not_overwritten_by_later_exhausted_pool(make_case):
+    async def fail_502(data, chosen):
+        case.info["provider_key_index"] = 0
+        raise HTTPException(502, "bad gateway from p0")
+
+    providers = [provider("p0", None), provider("p1", None)]
+    pools = {"p0": Pool(slots=1, limited=False), "p1": Pool(slots=1, limited=True)}
+    case = make_case(providers, pools, process=fail_502)
+    response = await asyncio.wait_for(case.handler.request_model(request(), 0, None), 1)
+    assert response.status_code == 502
+    assert "bad gateway from p0" in json.loads(response.body)["error"]["message"]
+    assert case.attempts == ["p0"]
+    assert case.stats[0]["status_code"] == 502
+    assert case.stats[0]["provider"] == "p0"
+    assert json.loads(case.stats[0]["retry_path"])[-1]["provider_key_index"] == 0
 
 
 @pytest.mark.asyncio
@@ -170,6 +192,52 @@ async def test_same_priority_key_retry_precedes_fallback(make_case):
 
 
 @pytest.mark.asyncio
+async def test_retry_path_keeps_per_attempt_key_and_clears_stale_index(make_case):
+    async def process(data, chosen):
+        if len(case.attempts) == 1:
+            case.info.update(provider_key_index=0, _used_api_key="fixture-first-key")
+            raise HTTPException(503, "failed fixture-first-key")
+        if len(case.attempts) == 2:
+            # No credential selected for this attempt.
+            raise HTTPException(503, "pool unavailable")
+        case.info["provider_key_index"] = 2
+        return JSONResponse({"ok": True})
+
+    case = make_case([provider("p0"), provider("fallback", 1)],
+                     {"p0": Pool(slots=2), "fallback": Pool()}, process=process)
+    response = await case.handler.request_model(request(), 0, None)
+    assert response.status_code == 200
+    path = json.loads(case.info["retry_path"])
+    assert [hop["provider_key_index"] for hop in path] == [0, None]
+    assert [hop["status_code"] for hop in path] == [503, 503]
+    assert "fixture-first-key" not in case.info["retry_path"]
+    assert case.info["provider_key_index"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passthrough", [False, True])
+async def test_key_index_uses_config_order_before_oauth_failure(monkeypatch, passthrough):
+    from core.key_pool import ThreadSafeCircularList, configured_key_index, provider_api_circular_list
+    from core.passthrough import process_request_passthrough
+    from core.process_request import process_request
+
+    pool = ThreadSafeCircularList(["fixture-disabled", "fixture-used", "fixture-other"],
+                                  disabled_keys={"fixture-disabled"})
+    pool.items = ["fixture-used", "fixture-other", "fixture-disabled"]
+    monkeypatch.setitem(provider_api_circular_list, "p0", pool)
+    monkeypatch.setattr(handler_module, "_resolve_oauth_api_key", AsyncMock(side_effect=RuntimeError("test OAuth failure")))
+    info = {}
+    fn = process_request_passthrough if passthrough else process_request
+    kwargs = {"passthrough_ctx": SimpleNamespace()} if passthrough else {}
+    with pytest.raises(RuntimeError, match="test OAuth failure"):
+        await fn(request(), provider("p0"), None, SimpleNamespace(), lambda: info, Mock(), **kwargs)
+    assert info["provider_key_index"] == 1
+    assert configured_key_index(pool, "*") is None
+    assert configured_key_index(pool, "unlisted") is None
+    assert configured_key_index(ThreadSafeCircularList(["duplicate", "duplicate"]), "duplicate") is None
+
+
+@pytest.mark.asyncio
 async def test_failed_key_budget_downgrades_even_if_cooldown_expires(make_case):
     async def process(data, chosen):
         if chosen["provider"] != "fallback":
@@ -185,8 +253,9 @@ async def test_failed_key_budget_downgrades_even_if_cooldown_expires(make_case):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auto_retry,status", [(False, 503), (True, 400), (True, 429)])
-async def test_disabled_or_nonretryable_image_failure_is_not_retried(make_case, auto_retry, status):
+async def test_image_failure_retry_path_records_each_selected_key(make_case, auto_retry, status):
     async def fail(data, chosen):
+        case.info["provider_key_index"] = 0 if chosen["provider"] == "p0" else 1
         raise HTTPException(status, "upstream rejected request")
 
     case = make_case([provider("p0"), provider("p1", 1)], {"p0": Pool(), "p1": Pool()},
@@ -194,7 +263,11 @@ async def test_disabled_or_nonretryable_image_failure_is_not_retried(make_case, 
     kwargs = {} if auto_retry else {"override_providers": case.app.state.config["providers"]}
     response = await case.handler.request_model(request(), 0, None, **kwargs)
     assert response.status_code == status
-    assert case.attempts == ["p0"]
+    # 429 按普通限流规则切换渠道，400 或禁用重试时只尝试首个渠道。
+    expected = [("p0", 0), ("p1", 1)] if auto_retry and status == 429 else [("p0", 0)]
+    assert case.attempts == [name for name, _ in expected]
+    path = json.loads(case.info["retry_path"])
+    assert [(entry["provider"], entry["provider_key_index"]) for entry in path] == expected
 
 
 @pytest.mark.asyncio

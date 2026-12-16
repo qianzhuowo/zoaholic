@@ -409,6 +409,26 @@ def process_tool_parameters(data):
         process_tool_parameters(items)
 
 
+def extract_tool_call_signature(tc) -> str | None:
+    """从 ToolCall 的 extra_content、扩展属性或 id(__thought__ 编码) 中提取 thoughtSignature。"""
+    extra = (tc.model_extra or {}).get("extra_content") if hasattr(tc, "model_extra") else getattr(tc, "extra_content", None)
+    google_extra = extra.get("google") if isinstance(extra, dict) else None
+    if isinstance(google_extra, dict):
+        for key in ("thoughtSignature", "thought_signature", "signature"):
+            val = google_extra.get(key)
+            if val:
+                return val
+    model_extra = (tc.model_extra or {}) if hasattr(tc, "model_extra") else {}
+    for key in ("thoughtSignature", "thought_signature"):
+        val = model_extra.get(key) or getattr(tc, key, None)
+        if val:
+            return val
+    tc_id = getattr(tc, "id", None)
+    if isinstance(tc_id, str) and "__thought__" in tc_id:
+        return tc_id.split("__thought__", 1)[1]
+    return None
+
+
 def _extract_tool_result_text(content) -> str:
     """将 OpenAI tool 消息的 content (str | list[ContentItem] | None) 归一化为纯文本。"""
     if content is None:
@@ -634,16 +654,17 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
     try:
         request_messages = [Message(role="user", content=request.prompt)]
     except Exception:
-        request_messages = copy.deepcopy(request.messages)
+        request_messages = request.messages
     for msg in request_messages:
-        if msg.role == "assistant":
-            msg.role = "model"
-        elif msg.role in ("system", "developer"):
+        msg_role = msg.role
+        if msg_role == "assistant":
+            msg_role = "model"
+        elif msg_role in ("system", "developer"):
             if seen_non_system:
-                msg.role = "user"
+                msg_role = "user"
             else:
-                msg.role = "system"
-        if msg.role != "system":
+                msg_role = "system"
+        if msg_role != "system":
             seen_non_system = True
         
         parts = []
@@ -698,7 +719,7 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
             parts.append({"text": msg.content})
 
         # 3. 处理工具调用 (Model 角色下)
-        if msg.role == "model" and msg.tool_calls:
+        if msg_role == "model" and msg.tool_calls:
             for i, tc in enumerate(msg.tool_calls):
                 # 转换 arguments
                 try:
@@ -717,15 +738,8 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
                 if getattr(tc, "id", None):
                     tool_call_name_map[tc.id] = tc.function.name
                 pending_fc_names.append(tc.function.name)
-                # 签名逻辑：第一个 FC 必须携带签名（兼容 thoughtSignature / thought_signature / signature）
-                _ec_google = (getattr(tc, "extra_content", {}) or {}).get("google", {}) or {}
-                sig = (
-                    _ec_google.get("thoughtSignature")
-                    or _ec_google.get("thought_signature")
-                    or _ec_google.get("signature")
-                    or getattr(tc, "thoughtSignature", None)
-                    or getattr(tc, "thought_signature", None)
-                )
+                # 签名逻辑：第一个 FC 必须携带签名（兼容 thoughtSignature / thought_signature / signature 及 __thought__ 编码）
+                sig = extract_tool_call_signature(tc)
                 if not sig and i == 0:
                     sig = msg_signature or "skip_thought_signature_validator"
                 
@@ -741,7 +755,7 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
             parts[-1]["thoughtSignature"] = msg_signature
 
         # 5. 处理函数响应 (Tool 角色下)
-        if msg.role == "tool":
+        if msg_role == "tool":
             fc_name = None
             if msg.tool_call_id:
                 fc_name = tool_call_name_map.get(msg.tool_call_id)
@@ -770,9 +784,9 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
                     "role": "user",
                     "parts": [fr_part]
                 })
-        elif msg.role != "system" and parts:
-            messages.append({"role": msg.role, "parts": parts})
-        elif msg.role == "system":
+        elif msg_role != "system" and parts:
+            messages.append({"role": msg_role, "parts": parts})
+        elif msg_role == "system":
             # 系统提示词处理逻辑保持不变（不再将连续下划线压缩为单下划线）
             sys_text = "".join([p.get("text", "") for p in parts if "text" in p])
             if sys_text:
@@ -925,7 +939,7 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
                 "Image",
             ]
 
-    # 处理 OpenAI extra_body.google 配置，转换 snake_case 到 camelCase 后合并到 generationConfig
+    # 先转换 extra_body.google 的字段名，再区分请求顶层配置和生成参数。
     request_data = request.model_dump(exclude_unset=True)
     extra_body = request_data.get('extra_body')
     
@@ -957,7 +971,15 @@ async def get_gemini_payload(request, engine, provider, api_key=None):
                         target[key] = value
             
             converted_config = _convert_keys(google_config)
-            # 合并到 generationConfig 中（extra_body.google.thinking_config -> generationConfig.thinkingConfig）
+            for key in ("safetySettings", "cachedContent"):
+                if key in converted_config:
+                    payload[key] = converted_config.pop(key)
+            if "toolConfig" in converted_config:
+                # 显式调用策略覆盖自动生成的策略，避免同时发送两种拼写及相互冲突的 mode。
+                tool_config = converted_config.pop("toolConfig")
+                if isinstance(tool_config, dict) and "functionCallingConfig" not in tool_config:
+                    tool_config = {**payload.get("tool_config", {}), **tool_config}
+                payload["tool_config"] = tool_config
             _deep_merge(payload["generationConfig"], converted_config)
 
     if "gemini-2.5" in original_model and not _is_image_model(original_model):
@@ -1326,10 +1348,14 @@ async def fetch_gemini_response(client, url, headers, payload, model, timeout):
 
 async def fetch_gemini_response_stream(client, url, headers, payload, model, timeout):
     """处理 Gemini 流式响应"""
+    from ..response import release_stream_request_buffer
     timestamp = int(datetime.timestamp(datetime.now()))
     json_payload = await asyncio.to_thread(json_dumps_bytes, payload)
+    payload = None
     async with client.stream('POST', url, headers=headers, content=json_payload, timeout=timeout) as response:
+        json_payload = None
         error_message = await check_response(response, "fetch_gemini_response_stream")
+        release_stream_request_buffer(response)
         if error_message:
             yield _normalize_gemini_http_error(error_message)
             return

@@ -1,6 +1,6 @@
-import { Settings2 } from 'lucide-react';
-import { toastError } from './Toast';
-import { PluginParamsForm, type ParamSchema } from './PluginParamsForm';
+import { useEffect, useState } from 'react';
+import { formatConfig } from '../lib/pluginEntries';
+import type { ParamSchema } from './PluginParamsForm';
 
 export interface PluginProviderConfigMetadata {
   key: string;
@@ -16,130 +16,59 @@ export interface PluginConfigMetadata {
   provider_config?: PluginProviderConfigMetadata;
 }
 
-interface PluginProviderConfigFieldsProps {
-  providerConfig?: PluginProviderConfigMetadata;
-  selected: boolean;
-  providerConfigText: string;
-  onProviderConfigTextChange: (text: string) => void;
+export function PluginProviderConfigFields({ meta, raw, disabled, invalid, opened, onChange }: {
+  meta: PluginProviderConfigMetadata;
+  raw: string;
+  disabled: boolean;
+  invalid: boolean;
+  opened: boolean;
+  onChange: (text: string) => void;
+}) {
+  return (
+    <details className="ips-config" open={opened}>
+      <summary>{meta.title || (meta.type === 'text' ? '渠道配置' : '渠道配置（JSON）')}</summary>
+      {meta.description && <p className="ips-info">{meta.description}</p>}
+      <textarea rows={meta.type === 'text' ? 3 : 5} disabled={disabled && !invalid}
+        aria-label={meta.title || '渠道配置'} aria-invalid={invalid} spellCheck={false}
+        value={raw} placeholder={meta.example != null ? formatConfig(meta, meta.example) : ''}
+        onChange={event => onChange(event.target.value)} />
+      {invalid && <p role="alert">配置不是有效的 JSON</p>}
+      <div className="ips-actions">
+        {meta.type !== 'text' && <button type="button" disabled={disabled || invalid || !raw.trim()}
+          onClick={() => onChange(formatConfig(meta, JSON.parse(raw)))}>格式化</button>}
+        {meta.example != null && <button type="button" disabled={disabled}
+          onClick={() => onChange(formatConfig(meta, meta.example))}>填入示例</button>}
+        <button type="button" disabled={disabled && !invalid} onClick={() => onChange('')}>清空</button>
+      </div>
+    </details>
+  );
 }
 
-/** “插件配置”与 Pipeline 紧凑卡片共用的渠道级高级配置区域。 */
-export function PluginProviderConfigFields({
-  providerConfig,
-  selected,
-  providerConfigText,
-  onProviderConfigTextChange,
-}: PluginProviderConfigFieldsProps) {
-  if (!providerConfig?.key) return null;
-
-  const formatJsonText = (text: string): string => {
-    if (!text.trim()) return '';
-    return JSON.stringify(JSON.parse(text), null, 2);
+export function InlineProviderConfig({ meta, value, onChange, onValidityChange }: {
+  meta: PluginProviderConfigMetadata;
+  value: unknown;
+  onChange: (key: string, value: unknown) => void;
+  onValidityChange: (valid: boolean) => void;
+}) {
+  // Keep the user's whitespace/caret until another editor changes this preference.
+  const [draft, setDraft] = useState({ value, raw: formatConfig(meta, value), invalid: false });
+  if (!Object.is(value, draft.value)) setDraft({ value, raw: formatConfig(meta, value), invalid: false });
+  useEffect(() => {
+    onValidityChange(!draft.invalid);
+    return () => onValidityChange(true);
+  }, [draft.invalid, onValidityChange]);
+  const update = (raw: string) => {
+    let next: unknown;
+    if (raw.trim()) {
+      if (meta.type === 'text') next = raw;
+      else {
+        try { next = JSON.parse(raw); }
+        catch { setDraft({ value, raw, invalid: true }); return; }
+      }
+    }
+    setDraft({ value: next, raw, invalid: false });
+    onChange(meta.key, next);
   };
-
-  return (
-    <div className="space-y-2 mt-4" data-plugin-provider-config={providerConfig.key}>
-      <label className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-        <Settings2 className="w-3.5 h-3.5" />
-        {providerConfig.title || '渠道配置（JSON）'}
-      </label>
-
-      {providerConfig.description && (
-        <p className="text-xs text-muted-foreground">{providerConfig.description}</p>
-      )}
-
-      <textarea
-        value={providerConfigText}
-        onChange={(event) => onProviderConfigTextChange(event.target.value)}
-        disabled={!selected}
-        rows={6}
-        placeholder={providerConfig.example != null ? JSON.stringify(providerConfig.example, null, 2) : '请输入 JSON'}
-        className="w-full bg-background border border-border text-foreground focus:border-emerald-500 px-3 py-2 rounded-md text-sm font-mono disabled:opacity-50 outline-none"
-      />
-
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          disabled={!selected}
-          onClick={() => {
-            try {
-              onProviderConfigTextChange(formatJsonText(providerConfigText));
-            } catch (error: unknown) {
-              toastError(`格式化失败：${error instanceof Error ? error.message : 'invalid json'}`);
-            }
-          }}
-          className="text-xs font-medium text-muted-foreground hover:text-foreground px-2 py-1 bg-muted rounded disabled:opacity-50"
-        >
-          格式化
-        </button>
-
-        {providerConfig.example != null && (
-          <button
-            type="button"
-            disabled={!selected}
-            onClick={() => onProviderConfigTextChange(JSON.stringify(providerConfig.example, null, 2))}
-            className="text-xs font-medium text-emerald-600 dark:text-emerald-500 hover:text-emerald-500 px-2 py-1 bg-emerald-500/10 rounded disabled:opacity-50"
-          >
-            填入示例
-          </button>
-        )}
-
-        <button
-          type="button"
-          disabled={!selected}
-          onClick={() => onProviderConfigTextChange('')}
-          className="text-xs font-medium text-red-600 dark:text-red-400 hover:text-red-500 px-2 py-1 bg-red-500/10 rounded disabled:opacity-50"
-        >
-          清空
-        </button>
-      </div>
-    </div>
-  );
-}
-
-interface PluginConfigFieldsProps {
-  pluginName: string;
-  metadata?: PluginConfigMetadata;
-  selected: boolean;
-  options: string;
-  providerConfigText: string;
-  onOptionsChange: (options: string) => void;
-  onProviderConfigTextChange: (text: string) => void;
-}
-
-export function PluginConfigFields({
-  pluginName,
-  metadata,
-  selected,
-  options,
-  providerConfigText,
-  onOptionsChange,
-  onProviderConfigTextChange,
-}: PluginConfigFieldsProps) {
-  const paramsSchema = Array.isArray(metadata?.params_schema) ? metadata.params_schema : [];
-
-  return (
-    <div className="px-3 pb-3 pt-1 border-t border-border bg-muted/20" data-plugin-config-fields={pluginName}>
-      <div className="space-y-1.5 mt-2">
-        <label className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-          <Settings2 className="w-3.5 h-3.5" /> 插件参数
-        </label>
-        <PluginParamsForm
-          options={options}
-          schema={paramsSchema}
-          onChange={onOptionsChange}
-          disabled={!selected}
-          paramsHint={metadata?.params_hint}
-          size="normal"
-        />
-      </div>
-
-      <PluginProviderConfigFields
-        providerConfig={metadata?.provider_config}
-        selected={selected}
-        providerConfigText={providerConfigText}
-        onProviderConfigTextChange={onProviderConfigTextChange}
-      />
-    </div>
-  );
+  return <PluginProviderConfigFields meta={meta} raw={draft.raw} disabled={false} invalid={draft.invalid}
+    opened onChange={update} />;
 }

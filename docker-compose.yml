@@ -3,14 +3,27 @@ services:
     container_name: zoaholic
     build: .
     restart: always
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - 8001:8000
+    # 宿主机挂载目录需确保 uid/gid 10001 可写：mkdir -p data plugins && chown -R 10001:10001 data plugins
+    # 使用 CONFIG_STORAGE=file 时，配置文件存放在 ./data/api.yaml（容器内 /home/data/api.yaml），无需提前创建空文件，初始化向导会自动生成。
     volumes:
       - ./data:/home/data
+      - ./plugins:/home/plugins
     environment:
       - TZ=Asia/Shanghai
       - DB_TYPE=sqlite
       - DB_PATH=/home/data/stats.db
+      - DATA_DIR=/home/data
+      - API_YAML_PATH=/home/data/api.yaml
       - CONFIG_STORAGE=db
       # 安全：以下默认已收紧，按需调整
       # - TRUSTED_PROXIES=172.16.0.0/12          # 可信反代（默认回环+私网；宿主机 nginx 走网桥时默认即可）

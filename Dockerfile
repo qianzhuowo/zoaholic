@@ -29,28 +29,32 @@ RUN uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.tx
     uv pip install --system --no-cache -r requirements.txt
 
 # ===============
-# Stage 3: Runtime
+# Stage 3: Runtime (non-root)
 # ===============
 FROM python:3.11-slim-bullseye
 
 EXPOSE 8000
 WORKDIR /home
 
+RUN groupadd -g 10001 zoaholic && \
+    useradd -u 10001 -g 10001 -d /home -s /usr/sbin/nologin zoaholic && \
+    mkdir -p /home/data /home/plugins && \
+    chown -R 10001:10001 /home
+
 COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
-COPY . .
+COPY --chown=10001:10001 . .
 
 # 将前端产物放入后端 static/ 目录（FastAPI 直接挂载）
-COPY --from=frontend_builder /app/static ./static
+COPY --from=frontend_builder --chown=10001:10001 /app/static ./static
+
+ENV PYTHONDONTWRITEBYTECODE=1
 
 # Distrust affected roots in BOTH Debian's bundle and OpenSSL hash directory.
 # Run after all COPY operations so stale build artifacts cannot bypass the gate.
 # certifi is checked independently; no blanket TLS/env override is used.
 RUN python scripts/ca_guard.py --apply-system --verify
 
+USER 10001:10001
+
 # 部分云平台会注入 $PORT；用 shell 形式让变量生效
-# 部分云平台会注入 $PORT；用 shell 形式让变量生效
-# 修改原因：--forwarded-allow-ips '*' 默认信任任意对端，可被直连伪造来源 IP。
-# 修改方式：默认仅信任回环，反代在容器外时通过 FORWARDED_ALLOW_IPS 指定网桥/代理地址；
-# 监听地址同样支持 HOST 覆盖（容器内默认 0.0.0.0）。
-# 目的：与应用层 TRUSTED_PROXIES 一致，收紧代理信任边界。
-CMD ["sh", "-c", "python -m uvicorn main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+CMD ["sh", "-c", "python -m uvicorn main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --no-server-header --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

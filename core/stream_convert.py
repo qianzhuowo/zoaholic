@@ -17,6 +17,7 @@ import time
 
 from .log_config import logger
 from .stream_errors import extract_stream_error
+from .usage import RESPONSES_TERMINAL_EVENTS, build_openai_usage, extract_cache_usage
 
 
 def encode_sse(data, event=None):
@@ -124,6 +125,8 @@ async def assemble_stream_to_json(stream_generator):
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
+    cache_usage = {}
+    native_response = None
 
     try:
         async for _event, data in iter_sse_events(stream_generator):
@@ -132,6 +135,10 @@ async def assemble_stream_to_json(stream_generator):
             # 错误响应直接返回
             if extract_stream_error(data):
                 return data
+
+            if (data.get("type") or _event) in RESPONSES_TERMINAL_EVENTS and isinstance(data.get("response"), dict):
+                native_response = data["response"]
+                continue
 
             if data.get("id") and not msg_id:
                 msg_id = data["id"]
@@ -149,8 +156,9 @@ async def assemble_stream_to_json(stream_generator):
                     role = delta["role"]
                 if "content" in delta and isinstance(delta["content"], str):
                     content += delta["content"]
-                if "reasoning_content" in delta and isinstance(delta["reasoning_content"], str):
-                    reasoning_content += delta["reasoning_content"]
+                if "reasoning_content" in delta:
+                    from .channels.openai_channel import flatten_reasoning_content
+                    reasoning_content += flatten_reasoning_content(delta["reasoning_content"])
                 if "refusal" in delta and isinstance(delta["refusal"], str):
                     refusal = (refusal or "") + delta["refusal"]
 
@@ -171,6 +179,8 @@ async def assemble_stream_to_json(stream_generator):
                                 tool_calls_accum[idx]["id"] = tc["id"]
                             if tc.get("type"):
                                 tool_calls_accum[idx]["type"] = tc["type"]
+                        if tc.get("extra_content"):
+                            tool_calls_accum[idx]["extra_content"] = tc["extra_content"]
                         fn = tc.get("function", {})
                         if fn.get("name"):
                             tool_calls_accum[idx]["function"]["name"] = fn["name"]
@@ -182,6 +192,7 @@ async def assemble_stream_to_json(stream_generator):
 
             usage = data.get("usage")
             if usage and isinstance(usage, dict):
+                cache_usage.update({k: v for k, v in extract_cache_usage(usage).items() if v})
                 pt = usage.get("prompt_tokens")
                 ct = usage.get("completion_tokens")
                 tt = usage.get("total_tokens")
@@ -199,6 +210,9 @@ async def assemble_stream_to_json(stream_generator):
             "status_code": 502,
             "details": str(e),
         }
+
+    if native_response is not None:
+        return native_response
 
     # 组装 message
     message = {"role": role, "refusal": refusal}
@@ -229,11 +243,7 @@ async def assemble_stream_to_json(stream_generator):
                 "finish_reason": finish_reason or "stop",
             }
         ],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        },
+        "usage": build_openai_usage(prompt_tokens, completion_tokens, total_tokens, **cache_usage),
         "system_fingerprint": None,
     }
 

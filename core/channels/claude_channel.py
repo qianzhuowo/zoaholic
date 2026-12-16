@@ -447,7 +447,9 @@ async def get_claude_payload(request, engine, provider, api_key=None):
         tools = payload.get("tools", [])  # 保留已有的工具（如插件添加的）
         for tool in request.tools:
             # 检查是否已经是 Claude 服务器端工具格式（如 web_search_20250305）
-            if hasattr(tool, 'dict'):
+            if hasattr(tool, 'model_dump'):
+                tool_dict = tool.model_dump()
+            elif hasattr(tool, 'dict'):
                 tool_dict = tool.dict()
             else:
                 tool_dict = tool if isinstance(tool, dict) else {}
@@ -619,10 +621,14 @@ async def fetch_claude_response(client, url, headers, payload, model, timeout):
 
 async def fetch_claude_response_stream(client, url, headers, payload, model, timeout):
     """处理 Claude 流式响应"""
+    from ..response import release_stream_request_buffer
     timestamp = int(datetime.timestamp(datetime.now()))
     json_payload = await asyncio.to_thread(json_dumps_text, payload)
+    payload = None
     async with client.stream('POST', url, headers=headers, content=json_payload, timeout=timeout) as response:
+        json_payload = None
         error_message = await check_response(response, "fetch_claude_response_stream")
+        release_stream_request_buffer(response)
         if error_message:
             yield error_message
             return

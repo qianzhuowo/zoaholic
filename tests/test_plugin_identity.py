@@ -87,6 +87,12 @@ def test_entry_point_uses_declared_name(monkeypatch):
 
 
 def test_management_api_accepts_listed_name(plugin_file, monkeypatch):
+    from unittest.mock import AsyncMock
+    from core.security import hash_password
+
+    password = 'fixture-password'
+    user = SimpleNamespace(password_hash=hash_password(password))
+    monkeypatch.setattr(plugin_routes, 'get_admin_user', AsyncMock(return_value=user))
     manager = PluginManager([str(plugin_file.parent)])
     manager.load_plugin(str(plugin_file), activate=False)
     registry = Mock()
@@ -102,10 +108,11 @@ def test_management_api_accepts_listed_name(plugin_file, monkeypatch):
         assert client.post(f"/v1/plugins/{name}/disable").status_code == 200
         assert client.post(f"/v1/plugins/{name}/enable").status_code == 200
         assert client.post(f"/v1/plugins/{name}/reload").status_code == 200
-        response = client.delete(f"/v1/plugins/{name}")
+        assert client.delete(f"/v1/plugins/{name}").status_code == 403
+        response = client.request('DELETE', f"/v1/plugins/{name}", json={'admin_password': password})
         assert response.status_code == 200, response.text
         assert response.json()["success"]
         assert not plugin_file.exists()
         assert client.get("/v1/plugins").json()["plugins"] == []
-        assert client.delete(f"/v1/plugins/{name}").status_code == 404
+        assert client.request('DELETE', f"/v1/plugins/{name}", json={'admin_password': password}).status_code == 404
     registry.unregister_plugin_interceptors.assert_any_call(name)

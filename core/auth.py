@@ -5,6 +5,8 @@
 所有路由建议只从此模块导入 verify_api_key / verify_admin_api_key / rate_limit_dependency。
 """
 
+import re
+from collections.abc import Mapping
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Request
@@ -26,50 +28,77 @@ rate_limiter = InMemoryRateLimiter()
 
 
 MAX_API_TOKEN_LENGTH = 8192
+_INVALID_TOKEN = re.compile(r"[\s,\x00-\x1f\x7f-\x9f]")
 
 
 def normalize_extracted_token(value: Optional[str]) -> Optional[str]:
-    """Normalize a single token, rejecting controls, whitespace and header lists."""
+    """凭据只能包含单个值，首尾只允许普通空格。"""
     if not isinstance(value, str):
         return None
-    # Do not strip away control characters before validating the input.
-    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
-        return None
     token = value.strip(" ")
-    if not token or len(token) > MAX_API_TOKEN_LENGTH:
-        return None
-    if any(char.isspace() or char == "," for char in token):
+    if not token or len(token) > MAX_API_TOKEN_LENGTH or _INVALID_TOKEN.search(token):
         return None
     return token
 
 
 def parse_bearer_authorization(value: Optional[str]) -> Optional[str]:
-    """Accept only a Bearer scheme and one token, with ordinary space separators."""
     if not isinstance(value, str):
         return None
-    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
-        return None
-    scheme, separator, token = value.strip(" ").partition(" ")
+    scheme, separator, token = value.lstrip(" ").partition(" ")
     if not separator or scheme.lower() != "bearer":
         return None
     return normalize_extracted_token(token)
 
 
-async def _extract_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = None) -> Optional[str]:
-    """Prefer nonblank x-api-key, otherwise strictly parse the actual Bearer header."""
-    x_api_key = request.headers.get("x-api-key")
-    if x_api_key is not None and x_api_key.strip():
-        # An invalid nonblank key must not fall through to another identity.
-        return normalize_extracted_token(x_api_key)
+def extract_header_token(
+    headers: Mapping[str, str], credentials: Optional[HTTPAuthorizationCredentials] = None
+) -> Optional[str]:
+    """HTTP 和 WebSocket 共用。保留重复头信息，避免不同入口分别取首值和末值。"""
+    values = {}
+    for key, value in headers.items():
+        name = key.lower()
+        if name in ("x-api-key", "authorization"):
+            if name in values:
+                return None
+            values[name] = value
 
-    auth_header = request.headers.get("Authorization")
-    if auth_header is not None:
-        # HTTPBearer may hide malformed/unsupported headers; the raw header wins.
-        return parse_bearer_authorization(auth_header)
-
-    if credentials and isinstance(credentials.scheme, str) and credentials.scheme.lower() == "bearer":
+    api_key = values.get("x-api-key")
+    if api_key is not None and api_key.strip(" \t"):
+        return normalize_extracted_token(api_key)
+    if "authorization" in values:
+        return parse_bearer_authorization(values["authorization"])
+    if isinstance(credentials, HTTPAuthorizationCredentials) and credentials.scheme.lower() == "bearer":
         return normalize_extracted_token(credentials.credentials)
     return None
+
+
+async def _extract_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials] = None) -> Optional[str]:
+    return extract_header_token(request.headers, credentials)
+
+
+def list_admin_api_keys(conf_or_keys: object) -> list[str]:
+    """从配置字典或 api_keys 列表中提取显式声明 role 含 admin 的 API Key 列表。"""
+    if isinstance(conf_or_keys, dict):
+        api_keys = conf_or_keys.get("api_keys") or []
+    elif isinstance(conf_or_keys, list):
+        api_keys = conf_or_keys
+    else:
+        return []
+    if not isinstance(api_keys, list):
+        return []
+    result: list[str] = []
+    for item in api_keys:
+        if isinstance(item, dict) and "admin" in str(item.get("role", "")).lower():
+            key = item.get("api")
+            if key:
+                result.append(str(key))
+    return result
+
+
+def select_admin_api_key(conf_or_keys: object) -> Optional[str]:
+    """从配置中选择第一把显式声明为 admin 角色的 API Key。"""
+    keys = list_admin_api_keys(conf_or_keys)
+    return keys[0] if keys else None
 
 
 async def rate_limit_dependency(request: Request):
@@ -79,7 +108,8 @@ async def rate_limit_dependency(request: Request):
     根据 app.state.global_rate_limit 对所有请求进行限流。
     """
     app = request.app
-    if await rate_limiter.is_rate_limited("global", app.state.global_rate_limit):
+    global_limit = getattr(app.state, "global_rate_limit", None)
+    if global_limit and await rate_limiter.is_rate_limited("global", global_limit):
         raise HTTPException(status_code=429, detail="Too many requests")
 
 
@@ -100,10 +130,6 @@ def _resolve_admin_api_index(app) -> Optional[int]:
             role = str(item.get("role", "")).lower()
             if "admin" in role:
                 return i
-
-        # 单 key 情况默认视为 admin
-        if len(api_keys_db) == 1:
-            return 0
 
     return None
 
@@ -317,17 +343,14 @@ def authenticate_admin_api_key_token(app, token: Optional[str], client_ip: Optio
         # 目的：管理端和用户端都遵守同一层级的访问控制规则。
         raise_ip_blocked()
 
+    role_str = str(app.state.api_keys_db[api_index].get("role", "")).lower()
     if require_explicit_role:
-        if str(app.state.api_keys_db[api_index].get("role", "")).lower() != "admin":
+        if role_str != "admin":
             raise HTTPException(status_code=403, detail="An explicitly configured administrator API Key is required")
         return token
 
-    # 单 key 情况直接视为 admin
-    if len(api_list) == 1:
-        return token
-
-    # 检查配置中的角色
-    if "admin" not in app.state.api_keys_db[api_index].get("role", ""):
+    # 检查配置中的角色（要求显式包含 admin 角色）
+    if "admin" not in role_str:
         raise HTTPException(status_code=403, detail="Permission denied")
 
     return token

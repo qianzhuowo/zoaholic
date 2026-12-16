@@ -16,12 +16,14 @@ Responses API WebSocket 透传端点
 上游是否走 WS 由渠道的 preferences.websocket 开关独立决定，两端解耦。
 """
 
+import os
 import uuid
 from time import time
 from typing import Any, Optional
 
 from fastapi import APIRouter, BackgroundTasks, WebSocket, WebSocketDisconnect
 
+from ..ip_blacklist import extract_client_ip
 from ..json_utils import json_loads, json_dumps_text
 from ..log_config import logger
 
@@ -45,17 +47,13 @@ async def _send_error_frame(websocket: WebSocket, status: int, message: str,
         pass
 
 
-def _get_client_ip(websocket: WebSocket) -> str:
-    """与 StatsMiddleware 相同的客户端 IP 解析（仅信任可信代理的转发头）。"""
-    from core.client_ip import resolve_client_ip
+MAX_WS_FRAME_BYTES = int(os.getenv("WS_MAX_FRAME_BYTES", str(10 * 1024 * 1024)))
 
+
+def _get_client_ip(websocket: WebSocket) -> str:
+    """统一委托 core.ip_blacklist.extract_client_ip 解析客户端 IP。"""
     client = websocket.client
-    return resolve_client_ip(
-        client.host if client else None,
-        forwarded_for=websocket.headers.get("x-forwarded-for"),
-        real_ip=websocket.headers.get("x-real-ip"),
-        cf_connecting_ip=websocket.headers.get("cf-connecting-ip"),
-    )
+    return extract_client_ip(websocket.headers, client.host if client else "unknown")
 
 
 def _authenticate(websocket: WebSocket) -> tuple[Optional[int], Optional[str], Optional[str]]:
@@ -422,6 +420,9 @@ async def responses_websocket(websocket: WebSocket) -> None:
     try:
         while True:
             raw = await websocket.receive_text()
+            if len(raw.encode("utf-8", errors="ignore")) > MAX_WS_FRAME_BYTES:
+                await _send_error_frame(websocket, 413, "frame payload too large", code="payload_too_large")
+                continue
             try:
                 frame = json_loads(raw)
             except Exception:
@@ -442,6 +443,12 @@ async def responses_websocket(websocket: WebSocket) -> None:
             payload = {k: v for k, v in frame.items() if k != "type"}
             if not payload.get("model"):
                 await _send_error_frame(websocket, 400, "missing required field: model")
+                continue
+
+            from core.auth import rate_limiter
+            global_limit = getattr(websocket.app.state, "global_rate_limit", None)
+            if global_limit and await rate_limiter.is_rate_limited("global", global_limit):
+                await _send_error_frame(websocket, 429, "Too many requests", code="rate_limit_exceeded")
                 continue
 
             # A live connection must not retain an index across key reorder/disable/migration.

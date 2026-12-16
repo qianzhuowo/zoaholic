@@ -9,13 +9,18 @@ import stat
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+from typing import Optional
 
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from routes.deps import rate_limit_dependency, verify_admin_api_key
+from core.file_utils import is_link_or_reparse
+from core.initialization import get_admin_user
 from core.log_config import logger
 from core.plugins import get_plugin_manager, get_interceptor_registry
+from core.security import verify_password
 
 
 router = APIRouter(prefix="/v1/plugins", tags=["plugins"])
@@ -27,6 +32,23 @@ MAX_PLUGIN_EXPANDED_BYTES = 64 * 1024 * 1024
 MAX_PLUGIN_ZIP_ENTRIES = 1024
 
 
+class PluginPasswordRequest(BaseModel):
+    admin_password: Optional[str] = None
+
+
+async def _require_admin_password(password: Optional[str] = None) -> None:
+    candidate = password if isinstance(password, str) else None
+    if not candidate:
+        raise HTTPException(status_code=403, detail="Administrator password is required")
+
+    admin_user = await get_admin_user()
+    if admin_user is None or not getattr(admin_user, "password_hash", None):
+        raise HTTPException(status_code=503, detail="Administrator account is not initialized")
+
+    if not verify_password(candidate, admin_user.password_hash):
+        raise HTTPException(status_code=403, detail="Invalid administrator password")
+
+
 def _validate_plugin_name(name: str) -> None:
     if (not name or name != name.strip() or name in (".", "..")
             or name.startswith(".") or any(char in name for char in "/\\:")
@@ -36,8 +58,8 @@ def _validate_plugin_name(name: str) -> None:
 
 def _plugin_upload_root() -> Path:
     root = PLUGINS_DIR.absolute()
-    # Do not follow an existing symlink in the configured installation path.
-    if any(path.is_symlink() for path in (root, *root.parents)):
+    # Do not follow an existing symlink or Windows NTFS junction in the configured installation path.
+    if any(is_link_or_reparse(path) for path in (root, *root.parents)):
         raise HTTPException(400, "Plugin installation directory cannot contain symlinks")
     root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
@@ -46,7 +68,7 @@ def _plugin_upload_root() -> Path:
 def _plugin_upload_target(root: Path, name: str, *, directory: bool) -> Path:
     _validate_plugin_name(name)
     target = root / name
-    if target.is_symlink() or not target.resolve().is_relative_to(root):
+    if is_link_or_reparse(target) or not target.resolve().is_relative_to(root):
         raise HTTPException(400, "Plugin target is outside the installation directory")
     if target.exists() and target.is_dir() != directory:
         raise HTTPException(400, "Plugin target has a conflicting file type")
@@ -103,7 +125,12 @@ def _extract_plugin_zip(archive_path: Path, destination: Path) -> None:
 
 
 def _remove_upload_target(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
+    if is_link_or_reparse(path):
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()
+        else:
+            path.unlink()
+    elif path.is_file():
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
@@ -313,6 +340,7 @@ async def get_plugin(name: str, _: int = Depends(verify_admin_api_key)):
 @router.post("/upload", dependencies=[Depends(rate_limit_dependency)])
 async def upload_plugin(
     file: UploadFile = File(...),
+    admin_password: Optional[str] = Form(default=None),
     _: int = Depends(verify_admin_api_key),
 ):
     """Install an administrator-supplied Python plugin, bounded to the plugin directory."""
@@ -323,6 +351,8 @@ async def upload_plugin(
     if not env_bool("ENABLE_PLUGIN_UPLOAD", True):
         raise HTTPException(status_code=403, detail="Plugin upload is disabled on this deployment")
 
+    # ⚠️ 高风险边界：插件代码直接运行在主进程内，写入或删除磁盘插件前必须核验管理员登录口令，切勿移除或跳过此检查。
+    await _require_admin_password(admin_password)
     filename = file.filename or ""
     _validate_plugin_name(filename)
     if not filename.endswith((".py", ".zip")):
@@ -486,22 +516,19 @@ async def reload_all_plugins(_: int = Depends(verify_admin_api_key)):
     manager = get_plugin_manager()
     interceptor_registry = get_interceptor_registry()
 
-    # 1. 注销所有已注册的插件拦截器
+    # 1. 注销所有已注册的插件拦截器并卸载插件（包含 teardown 与扩展点注销）
     existing_plugins = list(manager.loader.plugins.keys())
     for name in existing_plugins:
         try:
             interceptor_registry.unregister_plugin_interceptors(name)
         except Exception:
             pass
-
-    # 2. 卸载所有插件
-    for name in existing_plugins:
         try:
-            manager.loader.unload_plugin(name)
+            manager.unload_plugin(name)
         except Exception:
             pass
 
-    # 3. 清空插件注册表
+    # 2. 清空插件注册表
     manager.loader._plugins.clear()
 
     # 4. 重新扫描并加载
@@ -533,10 +560,17 @@ async def reload_all_plugins(_: int = Depends(verify_admin_api_key)):
 
 
 @router.delete("/{name}", dependencies=[Depends(rate_limit_dependency)])
-async def uninstall_plugin(name: str, _: int = Depends(verify_admin_api_key)):
+async def uninstall_plugin(
+    name: str,
+    payload: Optional[PluginPasswordRequest] = Body(default=None),
+    _: int = Depends(verify_admin_api_key),
+):
     """
     卸载并删除插件
     """
+    # ⚠️ 高风险边界：卸载会直接删除磁盘插件文件，必须先通过管理员登录口令核验，切勿跳过。
+    supplied_password = payload.admin_password if isinstance(payload, PluginPasswordRequest) else None
+    await _require_admin_password(supplied_password)
     manager = get_plugin_manager()
     info = manager.loader.get_plugin(name)
     

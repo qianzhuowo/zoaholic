@@ -28,7 +28,7 @@ assert_contains(form_source, "serializePluginOptions", "应导出 serializePlugi
 assert_contains(form_source, "PluginParamsForm", "应导出 PluginParamsForm 组件")
 assert_contains(form_source, "visible_when", "应支持 visible_when 条件显示")
 assert_contains(form_source, "type=\"number\"", "应渲染 number 输入框")
-assert_contains(form_source, "<select", "应渲染 select 控件")
+assert_contains(form_source, "<PlaneSelect", "应渲染 PlaneSelect 控件")
 assert_contains(form_source, "Switch.Root", "应渲染 toggle 开关")
 assert_contains(form_source, "multiple", "应渲染 multi-select 控件")
 assert_contains(form_source, "key=value", "应保留 key=value 模式说明")

@@ -13,6 +13,8 @@ import json
 import asyncio
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+from fastapi import HTTPException
+
 from core.json_utils import json_loads, json_dumps_text
 from core.models import RequestModel, Message, ContentItem, ImageUrl
 from core.stream_convert import encode_sse, iter_sse_events
@@ -44,11 +46,11 @@ async def extract_gemini_token(request: "Request") -> Optional[str]:
     return None
 
 
-def _parse_gemini_tools(native_body: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
-    """提取 Gemini tools.function_declarations 并转换为 OpenAI tools 结构"""
+def _parse_gemini_tools(native_body: Dict[str, Any]) -> tuple[list[dict] | None, str | dict | None]:
+    """将函数声明和调用限制一起转换，避免跨方言转发时扩大可选范围。"""
     native_tools = native_body.get("tools") or []
     if not isinstance(native_tools, list):
-        return None
+        return None, None
 
     tools: List[Dict[str, Any]] = []
     for tool_group in native_tools:
@@ -71,10 +73,38 @@ def _parse_gemini_tools(native_body: Dict[str, Any]) -> Optional[List[Dict[str, 
             }
             if isinstance(decl.get("parameters"), dict):
                 fn["parameters"] = decl.get("parameters")
-            if fn.get("name"):
+            if isinstance(fn["name"], str) and fn["name"]:
                 tools.append({"type": "function", "function": fn})
 
-    return tools or None
+    if not tools:
+        return None, None
+
+    config = native_body.get("toolConfig") or native_body.get("tool_config")
+    if not isinstance(config, dict):
+        return tools, None
+    calling = config.get("functionCallingConfig") or config.get("function_calling_config")
+    if not isinstance(calling, dict):
+        return tools, None
+
+    mode = str(calling.get("mode") or "").upper()
+    if mode in ("AUTO", "NONE"):
+        return tools, mode.lower()
+    if mode != "ANY":
+        return tools, None
+
+    # required 只要求必须调用工具，允许范围由实际转发的函数声明限定。
+    if "allowedFunctionNames" not in calling and "allowed_function_names" not in calling:
+        return tools, "required"
+    names = calling.get("allowedFunctionNames", calling.get("allowed_function_names"))
+    if not isinstance(names, list) or not all(isinstance(name, str) and name.strip() for name in names):
+        raise HTTPException(status_code=400, detail="allowedFunctionNames must be a list of function names")
+    allowed = set(names)
+    tools = [tool for tool in tools if tool["function"]["name"] in allowed]
+    if not tools:
+        raise HTTPException(status_code=400, detail="allowedFunctionNames does not match any declared function")
+    if len(tools) == 1:
+        return tools, {"type": "function", "function": {"name": tools[0]["function"]["name"]}}
+    return tools, "required"
 
 
 async def parse_gemini_request(
@@ -89,7 +119,7 @@ async def parse_gemini_request(
     - contents[].role/parts -> messages
     - systemInstruction -> system message
     - generationConfig -> temperature/max_tokens/top_p/top_k
-    - tools.function_declarations -> tools
+    - tools.function_declarations 和 toolConfig -> tools 和 tool_choice
     """
     messages: List[Message] = []
 
@@ -124,6 +154,10 @@ async def parse_gemini_request(
         if not isinstance(parts, list):
             continue
 
+        # 每次遇到包含 functionCall 的新 model turn 时清空旧配对队列，防止跨轮次同名工具调用 ID 错配
+        if role == "assistant" and any(isinstance(p, dict) and "functionCall" in p for p in parts):
+            _pending_call_ids.clear()
+
         content_items: List[ContentItem] = []
         text_acc: List[str] = []
         reasoning_acc: List[str] = []
@@ -150,6 +184,8 @@ async def parse_gemini_request(
                 _fc_name = str(fc.get("name") or "")
                 tc_id = f"call_{_call_seq}"
                 _call_seq += 1
+                if part_signature:
+                    tc_id = f"{tc_id}__thought__{part_signature}"
                 if _fc_name:
                     _pending_call_ids.setdefault(_fc_name, []).append(tc_id)
                 tc = {
@@ -177,10 +213,18 @@ async def parse_gemini_request(
                     # 找不到对应 functionCall（旧历史或截断请求）时保留旧行为，
                     # 用 name 兜底而不是直接崩溃。
                     _fr_call_id = _fr_name
+                raw_resp = fr.get("response")
+                if isinstance(raw_resp, dict):
+                    resp_dict = {
+                        k: v for k, v in raw_resp.items()
+                        if not str(k).startswith("media_ref") and not (isinstance(v, dict) and "$ref" in v)
+                    }
+                else:
+                    resp_dict = raw_resp if raw_resp is not None else {}
                 messages.append(Message(
                     role="tool",
                     name=_fr_name,
-                    content=json_dumps_text(fr.get("response") or {}, ensure_ascii=False),
+                    content=json_dumps_text(resp_dict, ensure_ascii=False),
                     tool_call_id=_fr_call_id
                 ))
                 continue
@@ -247,7 +291,7 @@ async def parse_gemini_request(
     if not isinstance(gen_config, dict):
         gen_config = {}
 
-    tools = _parse_gemini_tools(native_body)
+    tools, tool_choice = _parse_gemini_tools(native_body)
 
     if not messages:
         messages = [Message(role="user", content="")]
@@ -256,7 +300,7 @@ async def parse_gemini_request(
     # 这样可以确保像 thinkingConfig 这样的字段能透传到上游
     google_extra = {
         k: v for k, v in native_body.items()
-        if k not in ("contents", "systemInstruction", "generationConfig", "tools", "model", "stream")
+        if k not in ("contents", "systemInstruction", "generationConfig", "tools", "toolConfig", "tool_config", "model", "stream")
     }
     # 合并 generationConfig 中的额外字段
     for k, v in gen_config.items():
@@ -271,9 +315,52 @@ async def parse_gemini_request(
         top_p=gen_config.get("topP"),
         top_k=gen_config.get("topK"),
         tools=tools,
+        tool_choice=tool_choice,
         stream=stream_flag,
         extra_body={"google": google_extra} if google_extra else None,
     )
+
+
+def _build_gemini_function_call_part(
+    tc: Dict[str, Any],
+    fallback_signature: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """将 Canonical tool_call 字典转换为 Gemini functionCall part，并还原 thoughtSignature。"""
+    fn = tc.get("function")
+    if not isinstance(fn, dict):
+        return None
+    fn_name = fn.get("name")
+    if not fn_name:
+        return None
+    raw_args = fn.get("arguments")
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args:
+        try:
+            parsed_args = json_loads(raw_args)
+            args = parsed_args if isinstance(parsed_args, dict) else {}
+        except json.JSONDecodeError:
+            args = {}
+    else:
+        args = {}
+
+    part: Dict[str, Any] = {
+        "functionCall": {
+            "name": fn_name,
+            "args": args,
+        }
+    }
+    extra = tc.get("extra_content")
+    google_extra = extra.get("google") if isinstance(extra, dict) else None
+    sig = google_extra.get("thoughtSignature") if isinstance(google_extra, dict) else None
+    tc_id = tc.get("id")
+    if not sig and isinstance(tc_id, str) and "__thought__" in tc_id:
+        sig = tc_id.split("__thought__", 1)[1]
+    if not sig and fallback_signature:
+        sig = fallback_signature
+    if sig:
+        part["thoughtSignature"] = sig
+    return part
 
 
 async def render_gemini_response(
@@ -330,30 +417,17 @@ async def render_gemini_response(
 
         # 3. 工具调用 (Tool Calls)
         # 如果存在 tool_calls，Gemini 期望渲染为 functionCall parts
-        tool_calls = msg.get("tool_calls") or []
-        for i, tc in enumerate(tool_calls):
-            fn = tc.get("function") or {}
-            try:
-                args = json_loads(fn.get("arguments") or "{}")
-            except (ValueError, TypeError):
-                args = {}
-            
-            part = {
-                "functionCall": {
-                    "name": fn.get("name"),
-                    "args": args
-                }
-            }
-            # 签名逻辑：第一个函数调用必须携带签名（如果是 Gemini 3 模型）
-            # 我们优先从 tool_call 的 extra_content 中找，或者使用消息级别的签名
-            sig = (tc.get("extra_content") or {}).get("google", {}).get("thoughtSignature")
-            if not sig and i == 0:
-                sig = msg.get("thoughtSignature")
-            
-            if sig:
-                part["thoughtSignature"] = sig
-            
-            parts.append(part)
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for i, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                part = _build_gemini_function_call_part(
+                    tc,
+                    fallback_signature=msg.get("thoughtSignature") if i == 0 else None,
+                )
+                if part is not None:
+                    parts.append(part)
 
         # 4.兜底签名逻辑：如果没有工具调用，将签名附在最后一个文本块上
         if not tool_calls and msg.get("thoughtSignature") and parts:
@@ -483,6 +557,20 @@ async def render_gemini_stream(canonical_sse_chunk: str) -> str:
     elif content:
         # 普通 string content
         parts.append({"text": content})
+
+    tool_calls = delta.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for i, tc in enumerate(tool_calls):
+            if not isinstance(tc, dict):
+                continue
+            part = _build_gemini_function_call_part(
+                tc,
+                fallback_signature=thought_signature if i == 0 else None,
+            )
+            if part is not None:
+                if part.get("thoughtSignature") == thought_signature:
+                    thought_signature = None
+                parts.append(part)
 
     if thought_signature and parts:
         parts[-1]["thoughtSignature"] = thought_signature
@@ -648,7 +736,6 @@ async def get_gemini_model_handler(
     Gemini 获取单个模型详情 - GET /v1/models/{model} & /v1beta/models/{model}
     """
     from fastapi.responses import JSONResponse
-    from fastapi import HTTPException
     
     model_id = request.path_params.get("model")
     if not model_id:

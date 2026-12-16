@@ -6,10 +6,13 @@ import json
 import secrets
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+from core.ip_blacklist import _is_trusted_proxy
+from core.utils import scrub_sensitive_error_text
 from routes.deps import verify_admin_api_key
 
 router = APIRouter(tags=["OAuth"])
@@ -78,14 +81,39 @@ def _first_header_value(value: str | None) -> str:
     return value.split(",", 1)[0].strip()
 
 
+def _normalize_http_origin(value: str | None) -> str | None:
+    """提取合法的 http/https Origin（scheme://host[:port]），非法输入返回 None。"""
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or any(ch in raw for ch in (" ", "\t", "\r", "\n", "\\")):
+        return None
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
 def _build_redirect_uri(request: Request) -> str:
     """根据当前请求构建 Zoaholic 直连 OAuth callback 地址。"""
-    # 修改原因：auto 模式需要把 provider 回调指向 Zoaholic 后端，且线上通常经过反向代理。
-    # 修改方式：优先读取 X-Forwarded-Proto 和 X-Forwarded-Host，缺失时回退到 request.url 与 Host 头。
-    # 目的：让 Google、Antigravity 等允许自定义 redirect_uri 的 provider 可以直连完成 token 交换。
-    scheme = _first_header_value(request.headers.get("x-forwarded-proto")) or request.url.scheme
+    client = getattr(request, "client", None)
+    peer_host = getattr(client, "host", None)
+    trust_forwarded = peer_host is None or _is_trusted_proxy(peer_host)
+    scheme = (
+        (_first_header_value(request.headers.get("x-forwarded-proto")) if trust_forwarded else "")
+        or request.url.scheme
+    )
     host = (
-        _first_header_value(request.headers.get("x-forwarded-host"))
+        (_first_header_value(request.headers.get("x-forwarded-host")) if trust_forwarded else "")
         or _first_header_value(request.headers.get("host"))
         or request.url.netloc
     )
@@ -102,12 +130,18 @@ def _oauth_error_page(title: str, message: str, status_code: int = 400) -> HTMLR
     return HTMLResponse(f"<h2>{safe_title}</h2><p>{safe_message}</p>", status_code=status_code)
 
 
-def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: bool = False) -> HTMLResponse:
+def _oauth_success_page(
+    key_id: str,
+    state: str,
+    provider: str,
+    already_exists: bool = False,
+    target_origin: str | None = None,
+) -> HTMLResponse:
     """生成 OAuth 成功提示页，并通知前端窗口刷新账号列表。"""
-    # 修改原因：callback 页面需要把新增账号标识和渠道名传回管理前端，but key_id/provider 不能直接拼进脚本字符串。
-    # 修改方式：HTML 展示部分使用 html.escape，postMessage 载荷先用 json.dumps 序列化，再转义脚本敏感字符。
-    # 目的：完成弹窗登录闭环，同时避免账号字符串中的特殊字符破坏 HTML、JavaScript 或 script 标签边界。
+    # ⚠️ 高风险边界：postMessage 目标源必须保持精确源地址（或同源 window.location.origin），切勿改回 '*' 通配符。
+    # HTML 展示部分使用 html.escape，消息载荷与目标源统一做 JSON 与脚本边界转义。
     safe_key_id = html.escape(key_id)
+    script_nonce = secrets.token_urlsafe(16)
     message_payload = (
         json.dumps(
             {"type": "oauth_callback_success", "key_id": key_id, "state": state, "provider": provider, "already_exists": already_exists},
@@ -117,7 +151,21 @@ def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: 
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
-    return HTMLResponse(f"""
+    normalized_origin = _normalize_http_origin(target_origin)
+    target_origin_expr = (
+        json.dumps(normalized_origin, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        if normalized_origin
+        else "window.location.origin"
+    )
+    csp_header = (
+        f"default-src 'self'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
+    return HTMLResponse(
+        f"""
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>登录成功</title>
@@ -135,15 +183,18 @@ def _oauth_success_page(key_id: str, state: str, provider: str, already_exists: 
   <p>账号 <span class="email">{safe_key_id}</span> 已添加到 Zoaholic</p>
   <p>此窗口将在 3 秒后自动关闭</p>
 </div>
-<script>
-  if (window.opener) {{
-    window.opener.postMessage({message_payload}, '*');
+<script nonce="{script_nonce}">
+  const targetOrigin = {target_origin_expr};
+  if (window.opener && targetOrigin) {{
+    window.opener.postMessage({message_payload}, targetOrigin);
   }}
   setTimeout(() => window.close(), 3000);
 </script>
 </body>
 </html>
-""")
+""",
+        headers={"Content-Security-Policy": csp_header},
+    )
 
 
 def _token_data_from_body(body: dict) -> dict:
@@ -152,6 +203,66 @@ def _token_data_from_body(body: dict) -> dict:
     # 修改方式：复制 body 中除 key_id、type、provider、service_account_json 之外的字段。
     # 目的：让手动导入同时支持 refresh_token、access_token、id_token 等凭据字段，同时不污染凭据内容。
     return {k: v for k, v in body.items() if k not in {"key_id", "type", "provider", "service_account_json"}}
+
+
+def _build_app_scoped_oauth_config(app, channel_id: str) -> dict | None:
+    """在测试替身未提供 OAuthManager.refresh_provider 时，按 app.state.config 构造目标渠道作用域配置。"""
+    state = getattr(app, "state", None)
+    config = getattr(state, "config", None) if state is not None else None
+    if not isinstance(config, dict):
+        return None
+    providers = config.get("providers")
+    if not isinstance(providers, list):
+        api_cfg = config.get("api_config") if isinstance(config.get("api_config"), dict) else {}
+        providers = api_cfg.get("providers") if isinstance(api_cfg.get("providers"), list) else []
+    normalized = str(channel_id or "").strip()
+    matched = None
+    for item in providers:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("provider") or item.get("name") or "").strip() == normalized:
+            matched = item
+            break
+    global_prefs = config.get("preferences") if isinstance(config.get("preferences"), dict) else {}
+    return {
+        "_oauth_scoped": True,
+        "channel_id": normalized,
+        "providers": [matched] if isinstance(matched, dict) else [],
+        "preferences": dict(global_prefs),
+    }
+
+
+async def _refresh_credential_for_channel(app, oauth_mgr, oauth_provider, type_name: str, token_data: dict, channel_id: str) -> dict:
+    """统一通过渠道作用域刷新导入凭据，兼容旧测试替身签名。"""
+    import inspect
+
+    if hasattr(oauth_mgr, "refresh_provider"):
+        method = oauth_mgr.refresh_provider
+        try:
+            params = inspect.signature(method).parameters.values()
+            accepts_channel = any(
+                p.name == "channel_id" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_channel = False
+        if accepts_channel:
+            return await method(type_name, token_data, channel_id=channel_id)
+        return await method(type_name, token_data)
+
+    scoped_config = _build_app_scoped_oauth_config(app, channel_id)
+    if scoped_config is not None:
+        try:
+            params = inspect.signature(oauth_provider.refresh_token).parameters.values()
+            accepts_config = any(
+                p.name == "config" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_config = False
+        if accepts_config:
+            return await oauth_provider.refresh_token(token_data, config=scoped_config)
+    return await oauth_provider.refresh_token(token_data)
 
 
 def _first_non_empty_string(*values) -> str:
@@ -542,6 +653,7 @@ async def oauth_authorize(type: str, provider: str, request: Request, mode: str 
         )
 
     state = _encode_oauth_state(channel_id)
+    normalized_origin = _normalize_http_origin(origin)
     if effective_mode == "manual":
         # 修改原因：manual 模式必须使用 provider 白名单内的 localhost callback，否则授权服务会拒绝 redirect_uri。
         # 修改方式：优先使用路由覆盖表，其次使用 provider.localhost_redirect_uri，最后回退到基类默认值。
@@ -552,12 +664,13 @@ async def oauth_authorize(type: str, provider: str, request: Request, mode: str 
         )
     else:
         # 修改原因：auto 模式需要 provider 直接回跳 Zoaholic 后端 callback 端点。
-        # 修改方式：从当前请求和代理头动态生成 {scheme}://{host}/v1/oauth/callback。
-        # 目的：后端收到回调后可以直接换 token，并通过成功页 postMessage 通知管理前端。
-        if origin and origin.startswith("http"):
-            redirect_uri = f"{origin.rstrip('/')}/v1/oauth/callback"
+        # 修改方式：优先使用通过严格协议/主机校验的前端 origin，否则从当前请求和代理头生成 {scheme}://{host}/v1/oauth/callback。
+        # 目的：后端收到回调后可以直接换 token，并通过成功页向受限 targetOrigin 发送 postMessage 通知管理前端。
+        if normalized_origin:
+            redirect_uri = f"{normalized_origin}/v1/oauth/callback"
         else:
             redirect_uri = _build_redirect_uri(request)
+            normalized_origin = _normalize_http_origin(redirect_uri)
 
     auth_url, verifier = oauth_provider.build_auth_url(state, redirect_uri)
     created_at = time.time()
@@ -566,6 +679,7 @@ async def oauth_authorize(type: str, provider: str, request: Request, mode: str 
         "provider": channel_id,
         "verifier": verifier,
         "redirect_uri": redirect_uri,
+        "origin": normalized_origin,
         "created_at": created_at,
         "mode": effective_mode,
     }
@@ -630,7 +744,7 @@ async def oauth_exchange(request: Request):
                 code_verifier=flow["verifier"],
             )
     except Exception as exc:
-        return JSONResponse({"error": f"Token exchange failed: {exc}"}, status_code=500)
+        return JSONResponse({"error": f"Token exchange failed: {scrub_sensitive_error_text(exc)}"}, status_code=500)
 
     # 修改原因：渠道 api_keys 需要保存稳定可读的账号标识，Codex token 中通常能解析出邮箱。
     # 修改方式：优先使用 token_data.email；缺失时生成 oauth_ 前缀的短随机标识，并按 channel_id 注册。
@@ -689,7 +803,7 @@ async def oauth_callback(code: str, state: str, request: Request):
                 code_verifier=flow["verifier"],
             )
     except Exception as exc:
-        return _oauth_error_page("授权失败", f"换取 token 出错: {exc}", status_code=500)
+        return _oauth_error_page("授权失败", f"换取 token 出错: {scrub_sensitive_error_text(exc)}", status_code=500)
 
     # 修改原因：渠道 api_keys 需要保存稳定可读的账号标识，Codex token 中通常能解析出邮箱。
     # 修改方式：优先使用 token_data.email；缺失时生成 oauth_ 前缀的短随机标识，并按 pending flow 中的 provider 注册。
@@ -698,7 +812,14 @@ async def oauth_callback(code: str, state: str, request: Request):
     key_id = email or f"oauth_{secrets.token_hex(4)}"
     already_exists = _key_exists_in_provider(request.app, channel_id, key_id)
     await oauth_mgr.register(channel_id, key_id, flow["type"], token_data)
-    return _oauth_success_page(key_id, state, channel_id, already_exists=already_exists)
+    callback_origin = _normalize_http_origin(flow.get("origin")) or _normalize_http_origin(flow.get("redirect_uri"))
+    return _oauth_success_page(
+        key_id,
+        state,
+        channel_id,
+        already_exists=already_exists,
+        target_origin=callback_origin,
+    )
 
 
 @router.post("/v1/oauth/import", dependencies=[Depends(verify_admin_api_key)])
@@ -742,10 +863,9 @@ async def import_account(request: Request):
 
         if oauth_provider:
             try:
-                if hasattr(oauth_mgr, "refresh_provider"):
-                    updated = await oauth_mgr.refresh_provider(type_name, token_data)
-                else:
-                    updated = await oauth_provider.refresh_token(token_data)
+                updated = await _refresh_credential_for_channel(
+                    request.app, oauth_mgr, oauth_provider, type_name, token_data, channel_id
+                )
                 already_exists = _key_exists_in_provider(request.app, channel_id, client_email)
                 await oauth_mgr.register(channel_id, client_email, type_name, updated)
                 if not already_exists:
@@ -764,10 +884,9 @@ async def import_account(request: Request):
     token_data = _token_data_from_body(body)
     try:
         if body.get("refresh_token") and oauth_provider:
-            if hasattr(oauth_mgr, "refresh_provider"):
-                updated = await oauth_mgr.refresh_provider(type_name, token_data)
-            else:
-                updated = await oauth_provider.refresh_token(token_data)
+            updated = await _refresh_credential_for_channel(
+                request.app, oauth_mgr, oauth_provider, type_name, token_data, channel_id
+            )
             email = updated.get("email")
             final_key_id = email if email else key_id
             already_exists = _key_exists_in_provider(request.app, channel_id, final_key_id)
@@ -830,13 +949,9 @@ async def batch_import(request: Request):
 
                 try:
                     if token_data.get("refresh_token") and oauth_provider:
-                        # 修改原因：CPA/sub2api 导出中的 access_token 可能已经临近过期，refresh_token 可用时应先刷新再落库。
-                        # 修改方式：优先走 OAuthManager.refresh_provider 以继承运行时配置注入；旧 manager 或测试替身缺失该方法时回退到 provider.refresh_token。
-                        # 目的：保存更新后的 access_token 和可能轮换后的 refresh_token，减少导入后首次请求失败概率。
-                        if hasattr(oauth_mgr, "refresh_provider"):
-                            token_data = await oauth_mgr.refresh_provider(type_name, token_data)
-                        else:
-                            token_data = await oauth_provider.refresh_token(token_data)
+                        token_data = await _refresh_credential_for_channel(
+                            request.app, oauth_mgr, oauth_provider, type_name, token_data, channel_id
+                        )
 
                     if not token_data.get("access_token"):
                         skipped += 1

@@ -7,6 +7,8 @@
 """
 
 import json
+import re
+from typing import Any, List, Optional
 import httpx
 import traceback
 from httpx_socks import AsyncProxyTransport
@@ -245,19 +247,32 @@ def get_engine(provider, endpoint=None, original_model=""):
 
     return engine, stream, stream_mode
 
-def get_proxy(proxy, client_config = {}):
-    if proxy:
-        # 解析代理URL
-        parsed = urlparse(proxy)
-        scheme = parsed.scheme.rstrip('h')
+def get_proxy(proxy, client_config=None):
+    if client_config is None:
+        client_config = {}
+    if not proxy:
+        return client_config
 
-        if scheme == 'socks5':
-            proxy = proxy.replace('socks5h://', 'socks5://')
-            transport = AsyncProxyTransport.from_url(proxy)
-            client_config["transport"] = transport
-            # print("proxy", proxy)
-        else:
-            client_config["proxy"] = proxy
+    parsed = urlparse(proxy)
+    raw_scheme = parsed.scheme.lower()
+    scheme = raw_scheme.rstrip("ha")
+
+    if scheme in ("socks5", "socks4"):
+        # 保留 socks5h / socks4a 的远端 DNS 解析标志 (rdns=True)
+        rdns = raw_scheme in ("socks5h", "socks4a")
+        normalized_proxy = (
+            proxy.replace("socks5h://", "socks5://", 1)
+            .replace("SOCKS5H://", "socks5://", 1)
+            .replace("socks4a://", "socks4://", 1)
+            .replace("SOCKS4A://", "socks4://", 1)
+        )
+        transport_kwargs = {"rdns": rdns}
+        for key in ("verify", "cert", "trust_env", "limits", "http2"):
+            if key in client_config:
+                transport_kwargs[key] = client_config[key]
+        client_config["transport"] = AsyncProxyTransport.from_url(normalized_proxy, **transport_kwargs)
+    else:
+        client_config["proxy"] = proxy
     return client_config
 
 
@@ -333,8 +348,8 @@ def truncate_for_logging(
         result_lines = []
         
         for line in lines:
-            if line.startswith('data: '):
-                data_str = line[6:]  # 去掉 "data: " 前缀
+            if line.startswith('data:'):
+                data_str = line[5:].lstrip()
                 if data_str == '[DONE]':
                     result_lines.append(line)
                 else:
@@ -356,9 +371,13 @@ def truncate_for_logging(
             data = data.decode("utf-8", errors="replace")
 
         if isinstance(data, str):
-            # 若大体积 JSON 字符串（>256KB，如含 Base64 图片的请求/响应）中夹带超长字面量，
-            # 先用 C 正则原地截断 >4096 字符的巨型字符串字面量，避免全量 json.loads 展开 10MB+ AST 树
-            if len(data) > 256 * 1024 and not data.lstrip().startswith('data: '):
+            # Responses 常以 event: 或心跳开头，按帧截断才能保留末尾的用量。
+            stripped = data.lstrip()
+            is_sse = stripped.startswith('data:') or (
+                stripped.startswith(('event:', ':', 'id:', 'retry:')) and '\ndata:' in stripped
+            )
+            # 大体积非流式 JSON 先截断巨型字符串，避免展开完整的 Base64 数据。
+            if len(data) > 256 * 1024 and not is_sse:
                 import re as _re_trunc
                 _ms = max_str_length
                 data = _re_trunc.sub(
@@ -366,9 +385,7 @@ def truncate_for_logging(
                     lambda m: f'"{m.group(1)[:_ms]}... [截断 {len(m.group(1)) - _ms} 字符]"',
                     data,
                 )
-            # 检测是否是 SSE 格式（以 "data: " 开头）
-            stripped = data.strip()
-            if stripped.startswith('data: '):
+            if is_sse:
                 # SSE 流式响应格式，对每个事件块内部进行截断
                 serialized = _truncate_sse(data)
             else:
@@ -389,3 +406,54 @@ def truncate_for_logging(
         serialized = serialized[:max_total_size] + f"... [截断总计 {len(serialized) - max_total_size} 字符]"
 
     return serialized
+
+
+_QUERY_SECRET_RE = re.compile(
+    r'((?:[?&]|\b)(?:key|api_key|apikey|token|access_token|client_secret|secret)=)([^&\s"\'\)\]]+)',
+    re.IGNORECASE,
+)
+_BEARER_SECRET_RE = re.compile(
+    r'\b(Bearer\s+)[A-Za-z0-9._\-]{12,}',
+    re.IGNORECASE,
+)
+_KNOWN_KEY_PATTERNS_RE = re.compile(
+    r'\b(?:AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z_\-.]{16,}|sk-[0-9A-Za-z_\-]{16,}|zk-[0-9A-Za-z_\-]{16,})\b'
+)
+
+
+def scrub_sensitive_error_text(text: Any, extra_secrets: Optional[List[Optional[str]]] = None) -> str:
+    """擦除异常或错误文本中的上游 API Key、URL 查询参数凭证与 Bearer Token。"""
+    raw = str(text or "")
+    if not raw:
+        return raw
+
+    if extra_secrets:
+        for secret in extra_secrets:
+            if isinstance(secret, str):
+                cleaned = secret.strip()
+                if len(cleaned) >= 6 and cleaned in raw:
+                    raw = raw.replace(cleaned, "***")
+
+    raw = _QUERY_SECRET_RE.sub(r"\1***", raw)
+    raw = _BEARER_SECRET_RE.sub(r"\1***", raw)
+    raw = _KNOWN_KEY_PATTERNS_RE.sub("***", raw)
+    return raw
+
+
+def is_valid_model_name(model_name: str, *, check_encoded: bool = False) -> bool:
+    """校验模型名称格式（过滤相对路径符、URL 查询/锚点分隔符与控制字符）。"""
+    if not model_name:
+        return False
+    if (
+        ".." in model_name
+        or "\\" in model_name
+        or "?" in model_name
+        or "#" in model_name
+        or any(ord(ch) < 32 for ch in model_name)
+    ):
+        return False
+    if check_encoded:
+        lowered = model_name.lower()
+        if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
+            return False
+    return True

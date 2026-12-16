@@ -170,3 +170,178 @@ async def test_vertex_payload_uses_oauth_access_token_and_project_id_from_reques
     assert "/projects/vertex-project/" in url
     assert "key=ya29.vertex-access" not in url
     assert payload["contents"][0]["parts"] == [{"text": "hello"}]
+
+
+@pytest.mark.asyncio
+async def test_vertex_oauth_refresh_and_import_use_target_channel_proxy_without_cross_channel_leak(monkeypatch, tmp_path):
+    from core.channels import vertex_channel
+    from core.oauth.manager import OAuthManager
+    from routes.oauth import import_account
+
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+
+    observed_proxies: list[str | None] = []
+
+    async def fake_get_access_token(client_email: str, private_key: str, proxy_url: str | None = None) -> str:
+        observed_proxies.append(proxy_url)
+        return f"ya29.{client_email}"
+
+    monkeypatch.setattr(vertex_channel, "get_access_token", fake_get_access_token)
+
+    runtime_config = {
+        "providers": [
+            {
+                "provider": "Vertex-First",
+                "engine": "vertex-gemini",
+                "preferences": {"proxy": "http://127.0.0.1:10809"},
+            },
+            {
+                "provider": "Vertex-Second",
+                "engine": "vertex-gemini",
+                "preferences": {"proxy": "socks5h://127.0.0.1:10820"},
+            },
+            {
+                "provider": "Vertex-Direct",
+                "engine": "vertex-gemini",
+                "preferences": {},
+            },
+        ],
+        "preferences": {},
+    }
+
+    mgr = OAuthManager(str(tmp_path / "oauth_state.json"))
+    mgr.set_config_ref(lambda: runtime_config)
+    await mgr.init()
+    mgr.register_provider("vertex-gemini", vertex_channel.VertexProvider())
+
+    # 1) Importing SA into Vertex-Second must use Vertex-Second's proxy, NOT Vertex-First's 10809
+    app = type("App", (), {"state": type("State", (), {"oauth_manager": mgr, "config": runtime_config})()})()
+
+    class ImportReq:
+        def __init__(self, target_provider: str, email: str):
+            self.app = app
+            self._target = target_provider
+            self._email = email
+
+        async def json(self):
+            return {
+                "provider": self._target,
+                "type": "vertex-gemini",
+                "service_account_json": {
+                    "type": "service_account",
+                    "project_id": "proj-2",
+                    "private_key": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
+                    "client_email": self._email,
+                },
+            }
+
+    # Avoid persisting api.yaml during unit test by pre-populating provider api list
+    runtime_config["providers"][1]["api"] = ["sa2@example.iam.gserviceaccount.com"]
+    runtime_config["providers"][2]["api"] = ["sa3@example.iam.gserviceaccount.com"]
+
+    res2 = await import_account(ImportReq("Vertex-Second", "sa2@example.iam.gserviceaccount.com"))
+    assert res2["key_id"] == "sa2@example.iam.gserviceaccount.com"
+    assert observed_proxies[-1] == "socks5h://127.0.0.1:10820"
+
+    # 2) Importing SA into Vertex-Direct (no channel proxy) must NOT steal Vertex-First's 10809
+    res3 = await import_account(ImportReq("Vertex-Direct", "sa3@example.iam.gserviceaccount.com"))
+    assert res3["key_id"] == "sa3@example.iam.gserviceaccount.com"
+    assert observed_proxies[-1] is None
+
+    # 3) Background/request resolve() refresh for Vertex-Second also uses Vertex-Second's proxy
+    mgr._state["Vertex-Second"]["sa2@example.iam.gserviceaccount.com"]["expires_at"] = 0
+    tok = await mgr.resolve("Vertex-Second", "sa2@example.iam.gserviceaccount.com")
+    assert tok == "ya29.sa2@example.iam.gserviceaccount.com"
+    assert observed_proxies[-1] == "socks5h://127.0.0.1:10820"
+
+
+@pytest.mark.asyncio
+async def test_vertex_express_probe_uses_provider_proxy(monkeypatch):
+    from core.channels import vertex_channel
+
+    vertex_channel._express_project_id_cache.clear()
+    captured_proxy = []
+
+    class FakeResp:
+        status_code = 403
+        text = "Permission denied on resource projects/my-exp-proj/locations/global"
+
+        def json(self):
+            return {"error": {"message": self.text}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            captured_proxy.append(kwargs.get("proxy"))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(vertex_channel.httpx, "AsyncClient", FakeClient)
+    pid, key = await vertex_channel.extract_vertex_express_project_id(
+        "AQ.testexpresskey",
+        "https://aiplatform.googleapis.com/v1beta",
+        proxy_url="socks5h://127.0.0.1:10820",
+    )
+    assert pid == "my-exp-proj"
+    assert key == "AQ.testexpresskey"
+    assert captured_proxy == ["socks5h://127.0.0.1:10820"]
+
+
+@pytest.mark.asyncio
+async def test_unscoped_named_config_never_picks_first_provider_and_express_callers_pass_proxy(monkeypatch):
+    from core.channels import vertex_channel
+    from core.models import RequestModel
+    from core.oauth.base import resolve_oauth_provider_context
+    from plugins.vertex_express_channel import get_vertex_express_payload
+
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+
+    unscoped_named_cfg = {
+        "providers": [
+            {
+                "provider": "打野vertex",
+                "engine": "vertex-gemini",
+                "preferences": {"proxy": "http://127.0.0.1:10809"},
+            }
+        ],
+        "preferences": {},
+    }
+    prov, proxy = resolve_oauth_provider_context(unscoped_named_cfg, engines=("vertex-gemini",))
+    assert prov == {}
+    assert proxy is None
+    assert vertex_channel._extract_vertex_proxy_from_config(unscoped_named_cfg) is None
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    assert vertex_channel._extract_vertex_proxy_from_config(unscoped_named_cfg) == "http://127.0.0.1:9999"
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+
+    express_calls: list[str | None] = []
+
+    async def fake_extract(api_key: str, base_url: str = "", proxy_url: str | None = None):
+        express_calls.append(proxy_url)
+        return "proj-exp", api_key
+
+    monkeypatch.setattr(vertex_channel, "extract_vertex_express_project_id", fake_extract)
+    req = RequestModel(model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=False)
+    prov_cfg = {
+        "provider": "Exp-Xiaoji",
+        "engine": "vertex-gemini",
+        "base_url": "https://aiplatform.googleapis.com/v1beta",
+        "model": ["gemini-2.5-flash"],
+        "preferences": {"proxy": "socks5h://127.0.0.1:10820"},
+    }
+    await vertex_channel.get_vertex_gemini_passthrough_meta(req, "vertex-gemini", prov_cfg, api_key="AQ.abc123")
+    await get_vertex_express_payload(req, "vertex-express", prov_cfg, api_key="AQ.abc123")
+    assert express_calls == ["socks5h://127.0.0.1:10820", "socks5h://127.0.0.1:10820"]

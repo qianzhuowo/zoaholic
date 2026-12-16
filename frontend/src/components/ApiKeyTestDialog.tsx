@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   X,
@@ -13,13 +13,12 @@ import {
   ChevronDown,
   ChevronUp,
   Settings2,
-  ToggleLeft,
-  ToggleRight,
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatApiKeyTestError, getInitialApiKeyTestModel, normalizeApiKeyTestModels } from '../lib/apiKeyTestDialog';
 import { toastWarning } from '../components/Toast';
+import { PlaneSelect } from './PlaneSelect';
 import { useAuthStore } from '../store/authStore';
 
 export interface ApiKeyObj {
@@ -117,14 +116,22 @@ export function ApiKeyTestDialog({
   const modelOptions = useMemo(() => normalizeApiKeyTestModels(availableModels), [availableModels]);
 
   // 弹窗每次打开/关闭都切换生命周期代际，并取消上一代的定时器和请求。
+  const openingRef = useRef({ availableModels, initialKeyIndex, testSingleKey });
+  useLayoutEffect(() => {
+    openingRef.current = { availableModels, initialKeyIndex, testSingleKey };
+  });
+
   useEffect(() => {
+    const requests = activeRequestsRef.current;
+    const { availableModels, initialKeyIndex } = openingRef.current;
+    const apiKeys = apiKeysRef.current;
     lifecycleEpochRef.current += 1;
     activeBatchRunIdRef.current = null;
     setIsRunning(false);
     if (autoTestTimerRef.current) clearTimeout(autoTestTimerRef.current);
     autoTestTimerRef.current = null;
-    activeRequestsRef.current.forEach(({ controller }) => controller.abort());
-    activeRequestsRef.current.clear();
+    requests.forEach(({ controller }) => controller.abort());
+    requests.clear();
     requestVersionsRef.current.clear();
     if (!open) return;
 
@@ -153,6 +160,7 @@ export function ApiKeyTestDialog({
         // 修改原因：这里的 testSingleKey 闭包仍可能读到 setModel 前的旧状态。
         // 修改方式：把当前渠道解析出的 firstModel 作为本次自动测试的显式覆盖值传入。
         // 目的：从 Key 行点击自动测试时，请求始终使用当前渠道模型。
+        const { testSingleKey } = openingRef.current;
         void testSingleKey(initialClientId, firstModel);
       }, 50);
     }
@@ -162,8 +170,8 @@ export function ApiKeyTestDialog({
       autoTestTimerRef.current = null;
       lifecycleEpochRef.current += 1;
       activeBatchRunIdRef.current = null;
-        activeRequestsRef.current.forEach(({ controller }) => controller.abort());
-      activeRequestsRef.current.clear();
+      requests.forEach(({ controller }) => controller.abort());
+      requests.clear();
     };
   }, [open]);
 
@@ -190,7 +198,7 @@ export function ApiKeyTestDialog({
 
   // 单 key 手动/自动测试增加 allowDisabled 参数（默认放行）；只有"测试全部"批量入口才继续遵守 includeDisabled。
   // 目的：解耦"批量测试范围"与"单个 key 手动测试"，方便用户按需验证任意一把 key。
-  const testSingleKey = async (clientId: string, modelOverride?: string, allowDisabled = true, batchRunId: number | null = null) => {
+  async function testSingleKey(clientId: string, modelOverride?: string, allowDisabled = true, batchRunId: number | null = null) {
     const keyObj = apiKeysRef.current.find(item => item._clientId === clientId);
     if (!keyObj) return;
     if (!allowDisabled && !includeDisabled && keyObj.disabled) return;
@@ -298,7 +306,7 @@ export function ApiKeyTestDialog({
     } finally {
       activeRequestsRef.current.delete(requestId);
     }
-  };
+  }
 
   const startAll = async () => {
     if (!canRun()) {
@@ -436,7 +444,7 @@ export function ApiKeyTestDialog({
           {/* ── Controls ── */}
           <div className="px-5 py-3 border-b border-border flex flex-col gap-2.5 flex-shrink-0">
             {/* 第一行：操作按钮 + 模型选择 */}
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               {!isRunning ? (
                 <button
                   onClick={startAll}
@@ -455,19 +463,12 @@ export function ApiKeyTestDialog({
               )}
 
               {/* 模型选择 - 占据剩余宽度 */}
-              <div className="flex-1 min-w-0">
+              <div className="order-last w-full min-w-0 sm:order-none sm:flex-1">
                 {modelOptions.length > 0 ? (
-                  <select
-                    value={model}
-                    onChange={e => setModel(e.target.value)}
-                    className="w-full bg-background border border-border rounded-lg px-3 py-1.5 text-sm font-mono text-foreground truncate"
-                  >
-                    {modelOptions.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
+                  <PlaneSelect label="测试模型" searchable className="font-mono" value={model} options={modelOptions} onChange={setModel} />
                 ) : (
                   <input
+                    aria-label="测试模型"
                     value={model}
                     onChange={e => setModel(e.target.value)}
                     placeholder="输入测试模型名，如 gpt-4o-mini"
@@ -643,11 +644,12 @@ export function ApiKeyTestDialog({
                         {/* 在测试按钮旁新增开关和删除按钮，仅在回调存在时渲染（保存后生效）。 */}
                         {onToggleKeyDisabled && (
                           <button
+                            type="button" role="switch" aria-checked={!k.disabled} aria-label={`启用第 ${idx + 1} 项`}
                             onClick={() => onToggleKeyDisabled(idx)}
-                            className={`p-1 flex-shrink-0 transition-colors ${k.disabled ? 'text-muted-foreground hover:text-foreground' : 'text-emerald-500 hover:text-emerald-600'}`}
+                            className="plane-switch plane-switch-small"
                             title={k.disabled ? '启用此 Key' : '禁用此 Key'}
                           >
-                            {k.disabled ? <ToggleLeft className="w-4 h-4" /> : <ToggleRight className="w-4 h-4" />}
+                            <span />
                           </button>
                         )}
                         {onDeleteKey && (

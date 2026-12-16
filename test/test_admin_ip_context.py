@@ -1,6 +1,5 @@
-﻿"""Offline admin-IP regressions: synthetic app state, actual auth, no upstream HTTP."""
+"""Offline admin-IP regressions: synthetic app state, actual auth, no upstream HTTP."""
 import asyncio
-import sys
 from types import SimpleNamespace
 
 import httpx
@@ -35,9 +34,11 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny_sync)
     ready = asyncio.Event()
     ready.set()
-    monkeypatch.setitem(sys.modules, "main", SimpleNamespace(_db_ready=ready))
+    from core import db_gate
+    monkeypatch.setattr(db_gate, "db_ready", ready)
     from core import middleware
     monkeypatch.setattr(middleware, "DISABLE_DATABASE", True)
+    monkeypatch.setattr(middleware, "db_ready", ready)
     info_token = middleware.request_info.set({})
     ip_token = middleware.client_ip_ctx.set(None)
     try:
@@ -121,7 +122,8 @@ async def test_non_v1_admin_auth_enforces_ip_policies(gateway, credential, level
     if peer == BLOCKED_IP:
         assert "admin_api_key" not in response.json()
     elif credential == "jwt":
-        assert response.json()["admin_api_key"] == ADMIN_KEY
+        assert "admin_api_key" not in response.json()
+        assert response.json()["role"] == "admin"
     else:
         assert response.json()["client_ip"] == peer
     assert gateway.middleware.client_ip_ctx.get() is None

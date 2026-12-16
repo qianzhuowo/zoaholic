@@ -1,7 +1,5 @@
 """Offline transport regressions: body limits, handshake gates and trusted IPs."""
 import asyncio
-import sys
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -9,7 +7,7 @@ from fastapi import FastAPI, Request, WebSocket
 from starlette.requests import ClientDisconnect
 
 from core import middleware
-from core.client_ip import resolve_client_ip
+from core.ip_blacklist import extract_client_ip
 from core.dialects.openai_responses_ws import _get_client_ip as ws_client_ip
 from core.ip_blacklist import apply_runtime_ip_blacklists
 
@@ -18,7 +16,7 @@ from core.ip_blacklist import apply_runtime_ip_blacklists
 def isolated_runtime(monkeypatch):
     ready = asyncio.Event()
     ready.set()
-    monkeypatch.setitem(sys.modules, "main", SimpleNamespace(_db_ready=ready))
+    monkeypatch.setattr(middleware, "db_ready", ready)
     monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", "8")
     monkeypatch.setenv("TRUSTED_PROXIES", "127.0.0.0/8,10.0.0.0/8,::1")
     monkeypatch.delenv("TRUST_CF_HEADERS", raising=False)
@@ -254,10 +252,24 @@ def test_cf_is_opt_in_trusted_single_ip_and_http_ws_consistent(monkeypatch, enab
     assert ws_client_ip(WebSocket(scope, receive=None, send=None)) == expected
 
 
-@pytest.mark.parametrize("xff", ["1.2.3.4, invalid", "1.2.3.4,", "fe80::1%eth0", "1.2.3.4:80"])
+def test_http_ws_combine_forwarded_headers_in_wire_order(monkeypatch):
+    monkeypatch.setenv("TRUST_CF_HEADERS", "true")
+    headers = [
+        (b"cf-connecting-ip", b"198.51.100.1"),
+        (b"cf-connecting-ip", b"198.51.100.2"),
+        (b"x-forwarded-for", b"198.51.100.7"),
+        (b"x-forwarded-for", b"203.0.113.2, 10.0.0.1"),
+    ]
+    scope = scope_for(headers=headers)
+    assert middleware.StatsMiddleware._get_client_ip(scope, headers) == "203.0.113.2"
+    scope["type"] = "websocket"
+    assert ws_client_ip(WebSocket(scope, receive=None, send=None)) == "203.0.113.2"
+
+
+@pytest.mark.parametrize("xff", ["1.2.3.4, invalid", "1.2.3.4,", "fe80::1%eth0", "1.2.3.4:80", "invalid, 10.0.0.1"])
 def test_invalid_forward_chain_never_becomes_client_identity(xff):
-    assert resolve_client_ip("127.0.0.1", forwarded_for=xff, real_ip="203.0.113.3") == "203.0.113.3"
-    assert resolve_client_ip("127.0.0.1", forwarded_for=xff, real_ip="invalid") == "127.0.0.1"
+    assert extract_client_ip({"x-forwarded-for": xff, "x-real-ip": "203.0.113.3"}, "127.0.0.1") == "203.0.113.3"
+    assert extract_client_ip({"x-forwarded-for": xff, "x-real-ip": "invalid"}, "127.0.0.1") == "127.0.0.1"
 
 
 @pytest.mark.asyncio

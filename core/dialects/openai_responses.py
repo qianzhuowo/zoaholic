@@ -13,7 +13,7 @@ from core.json_utils import json_dumps_text
 from core.models import RequestModel, Message, ContentItem
 from core.stream_convert import encode_sse, iter_sse_events
 from core.stream_errors import extract_stream_error
-from core.usage import extract_cache_usage
+from core.usage import RESPONSES_TERMINAL_EVENTS, extract_cache_usage, normalize_responses_usage
 
 from .registry import DialectDefinition, EndpointDefinition, register_dialect
 
@@ -26,122 +26,250 @@ if TYPE_CHECKING:
 # ============================================================
 
 
+def _normalize_tool_arguments(raw_args: Any) -> str:
+    """将工具调用参数归一化为字符串。"""
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, str):
+        return raw_args
+    return json_dumps_text(raw_args, ensure_ascii=False)
+
+
+def _normalize_tool_output(output_val: Any) -> str:
+    """将工具调用输出归一化为字符串（兼容空字符串、None、对象、数组和长文本）。"""
+    if output_val is None:
+        return ""
+    if isinstance(output_val, str):
+        return output_val
+    return json_dumps_text(output_val, ensure_ascii=False)
+
+
+def _normalize_tool_call_entry(raw_tc: Dict[str, Any], fallback_id: str) -> Dict[str, Any]:
+    """将 Responses / Chat 风格的工具调用项归一化为标准 OpenAI tool_call 结构。"""
+    fn_obj = raw_tc.get("function")
+    if not isinstance(fn_obj, dict):
+        fn_obj = {}
+    call_id = raw_tc.get("call_id") or raw_tc.get("id") or fallback_id
+    raw_name = raw_tc.get("name") or fn_obj.get("name")
+    fn_name = str(raw_name) if raw_name is not None else ""
+    if raw_tc.get("arguments") is not None:
+        raw_args = raw_tc["arguments"]
+    elif fn_obj.get("arguments") is not None:
+        raw_args = fn_obj["arguments"]
+    else:
+        raw_args = raw_tc.get("input")
+    tc_dict: Dict[str, Any] = {
+        "id": str(call_id),
+        "type": "function",
+        "function": {
+            "name": fn_name,
+            "arguments": _normalize_tool_arguments(raw_args),
+        },
+    }
+    if raw_tc.get("extra_content"):
+        tc_dict["extra_content"] = raw_tc["extra_content"]
+    return tc_dict
+
+
+def _append_or_merge_assistant_tool_call(
+    messages: List[Dict[str, Any]],
+    tc_dict: Dict[str, Any],
+    pending_reasoning: str = "",
+) -> None:
+    """将工具调用合并到上一条 assistant 消息，若不存在则新建一条 assistant 消息。"""
+    if (
+        messages
+        and messages[-1].get("role") == "assistant"
+        and "tool_call_id" not in messages[-1]
+    ):
+        prev = messages[-1]
+        if prev.get("content") is None:
+            prev["content"] = ""
+        prev.setdefault("tool_calls", []).append(tc_dict)
+        if pending_reasoning and not prev.get("reasoning_content"):
+            prev["reasoning_content"] = pending_reasoning
+    else:
+        msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [tc_dict],
+        }
+        if pending_reasoning:
+            msg["reasoning_content"] = pending_reasoning
+        messages.append(msg)
+
+
 def convert_responses_input_to_messages(input_data: Union[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """
     将 Responses API 的 input 转换为 Chat Completions 的 messages 格式
 
     Responses API input 格式：
     - 字符串: 直接作为 user 消息
-    - 数组: 消息列表，每个消息包含 role 和 content
-      - content 可以是字符串或数组
-      - 数组中的 item 类型: input_text, input_image, input_audio 等
-
-    Args:
-        input_data: Responses API 的 input 字段
-
-    Returns:
-        Chat Completions 格式的 messages 列表
+    - 数组: 消息或事件项列表：
+      - 普通消息: 包含 role 和 content（字符串或数组，含 input_text / output_text / summary_text / input_image 等）
+      - 顶层工具调用: function_call / custom_tool_call -> assistant.tool_calls
+      - 顶层工具输出: function_call_output / custom_tool_call_output -> role="tool"
+      - 混排的 Chat 格式消息: assistant(tool_calls) / role="tool"
     """
-    messages = []
+    messages: List[Dict[str, Any]] = []
 
-    # 如果是字符串，直接作为 user 消息
     if isinstance(input_data, str):
         return [{"role": "user", "content": input_data}]
 
-    # 如果是列表，逐个转换
     if isinstance(input_data, list):
+        call_seq = 0
+        pending_reasoning = ""
+
         for item in input_data:
             if isinstance(item, str):
-                # 字符串直接作为 user 消息
                 messages.append({"role": "user", "content": item})
-            elif isinstance(item, dict):
-                # Responses represents calls/results as separate input items, not messages.
-                if item.get("type") == "function_call":
-                    call = {"id": item.get("call_id") or item.get("id"), "type": "function",
-                            "function": {"name": item.get("name", ""),
-                                         "arguments": item.get("arguments", "{}")}}
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            top_type = item.get("type", "")
+
+            if top_type == "reasoning":
+                summary_parts = []
+                for key in ("summary", "content"):
+                    blocks = item.get(key)
+                    if isinstance(blocks, list):
+                        for block in blocks:
+                            if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]:
+                                summary_parts.append(block["text"])
+                if summary_parts:
+                    reasoning_text = "".join(summary_parts)
                     if messages and messages[-1].get("role") == "assistant":
-                        messages[-1].setdefault("tool_calls", []).append(call)
+                        prev_rc = messages[-1].get("reasoning_content")
+                        messages[-1]["reasoning_content"] = (
+                            f"{prev_rc}{reasoning_text}" if isinstance(prev_rc, str) and prev_rc else reasoning_text
+                        )
                     else:
-                        messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
-                    continue
-                if item.get("type") == "function_call_output":
-                    output = item.get("output", "")
-                    messages.append({"role": "tool", "tool_call_id": item.get("call_id"),
-                                     "content": output if isinstance(output, str) else json_dumps_text(output)})
-                    continue
-                role = item.get("role", "user")
-                content = item.get("content")
+                        pending_reasoning = f"{pending_reasoning}{reasoning_text}"
+                continue
 
-                # 处理 content
-                if content is None:
-                    continue
+            if top_type in ("function_call", "custom_tool_call"):
+                fallback_id = f"call_{call_seq}"
+                call_seq += 1
+                tc_dict = _normalize_tool_call_entry(item, fallback_id)
+                _append_or_merge_assistant_tool_call(messages, tc_dict, pending_reasoning)
+                pending_reasoning = ""
+                continue
 
-                if isinstance(content, str):
-                    # 字符串 content 直接使用
-                    messages.append({"role": role, "content": content})
-                elif isinstance(content, list):
-                    # 数组 content，需要转换 type
-                    converted_content = []
-                    for content_item in content:
-                        if isinstance(content_item, str):
-                            converted_content.append({"type": "text", "text": content_item})
-                        elif isinstance(content_item, dict):
-                            item_type = content_item.get("type", "")
+            role = item.get("role", "user")
+            content = item.get("content")
 
-                            # input_text -> text
-                            if item_type in ("input_text", "output_text"):
+            if (
+                top_type in ("function_call_output", "custom_tool_call_output")
+                or role == "tool"
+                or (item.get("tool_call_id") and top_type != "message")
+            ):
+                call_id = item.get("call_id") or item.get("tool_call_id") or item.get("id") or f"call_{call_seq}"
+                call_seq += 1
+                raw_output = item.get("output") if "output" in item else content
+                tool_msg: Dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": str(call_id),
+                    "content": _normalize_tool_output(raw_output),
+                }
+                if item.get("name"):
+                    tool_msg["name"] = str(item["name"])
+                messages.append(tool_msg)
+                continue
+
+            inline_tool_calls: List[Dict[str, Any]] = []
+            if isinstance(item.get("tool_calls"), list):
+                for raw_tc in item["tool_calls"]:
+                    if isinstance(raw_tc, dict):
+                        fallback_id = f"call_{call_seq}"
+                        call_seq += 1
+                        inline_tool_calls.append(_normalize_tool_call_entry(raw_tc, fallback_id))
+
+            converted_msg: Optional[Dict[str, Any]] = None
+            if content is None:
+                if inline_tool_calls:
+                    converted_msg = {
+                        "role": role,
+                        "content": "",
+                        "tool_calls": inline_tool_calls,
+                    }
+            elif isinstance(content, str):
+                converted_msg = {"role": role, "content": content}
+                if inline_tool_calls:
+                    converted_msg["tool_calls"] = inline_tool_calls
+            elif isinstance(content, list):
+                converted_content = []
+                for content_item in content:
+                    if isinstance(content_item, str):
+                        converted_content.append({"type": "text", "text": content_item})
+                    elif isinstance(content_item, dict):
+                        item_type = content_item.get("type", "")
+
+                        if item_type in ("input_text", "output_text", "text", "summary_text"):
+                            text_val = content_item.get("text", "")
+                            if text_val is not None and text_val != "":
                                 converted_content.append({
                                     "type": "text",
-                                    "text": content_item.get("text", "")
+                                    "text": text_val
                                 })
-                            # input_image -> image_url
-                            elif item_type == "input_image":
-                                image_url = content_item.get("image_url") or content_item.get("url")
-                                if image_url:
-                                    converted_content.append({
-                                        "type": "image_url",
-                                        "image_url": {"url": image_url}
-                                    })
-                            # input_audio -> file
-                            elif item_type == "input_audio":
-                                data = content_item.get("input_audio", {}).get("data", "")
-                                if data:
-                                    converted_content.append({
-                                        "type": "file",
-                                        "file": {"mime_type": "audio/wav", "data": data}
-                                    })
-                            # input_file -> file
-                            elif item_type == "input_file":
-                                file_obj = {}
-                                for field in ["file_id", "filename", "file_url", "file_data"]:
-                                    val = content_item.get(field)
-                                    if val is not None:
-                                        if field == "file_url" or (field == "file_data" and str(val).startswith("data:")):
-                                            file_obj["url"] = val
-                                        elif field == "file_data":
-                                            file_obj["data"] = val
-                                        else:
-                                            file_obj[field] = val
+                        elif item_type in ("tool_use", "function_call", "custom_tool_call"):
+                            fallback_id = f"call_{call_seq}"
+                            call_seq += 1
+                            inline_tool_calls.append(_normalize_tool_call_entry(content_item, fallback_id))
+                        elif item_type == "input_image":
+                            image_url = content_item.get("image_url") or content_item.get("url")
+                            if isinstance(image_url, dict):
+                                image_url = image_url.get("url")
+                            if image_url:
+                                converted_content.append({
+                                    "type": "image_url",
+                                    "image_url": {"url": image_url}
+                                })
+                        elif item_type == "input_audio":
+                            data = content_item.get("input_audio", {}).get("data", "")
+                            if data:
                                 converted_content.append({
                                     "type": "file",
-                                    "file": file_obj
+                                    "file": {"mime_type": "audio/wav", "data": data}
                                 })
-                            # 其他类型原样传递
-                            else:
-                                # 尝试保留原有格式（如 text, image_url）
-                                if item_type == "text":
-                                    converted_content.append(content_item)
-                                elif item_type == "image_url":
-                                    converted_content.append(content_item)
-                                else:
-                                    converted_content.append(content_item)
+                        elif item_type == "input_file":
+                            file_obj = {}
+                            for field in ["file_id", "filename", "file_url", "file_data"]:
+                                val = content_item.get(field)
+                                if val is not None:
+                                    if field == "file_url" or (field == "file_data" and str(val).startswith("data:")):
+                                        file_obj["url"] = val
+                                    elif field == "file_data":
+                                        file_obj["data"] = val
+                                    else:
+                                        file_obj[field] = val
+                            converted_content.append({
+                                "type": "file",
+                                "file": file_obj
+                            })
+                        else:
+                            converted_content.append(content_item)
 
-                    if converted_content:
-                        messages.append({"role": role, "content": converted_content})
-                else:
-                    # 其他类型尝试转为字符串
-                    messages.append({"role": role, "content": str(content)})
+                if converted_content or inline_tool_calls:
+                    converted_msg = {
+                        "role": role,
+                        "content": converted_content if converted_content else "",
+                    }
+                    if inline_tool_calls:
+                        converted_msg["tool_calls"] = inline_tool_calls
+            else:
+                converted_msg = {"role": role, "content": str(content)}
+                if inline_tool_calls:
+                    converted_msg["tool_calls"] = inline_tool_calls
+
+            if converted_msg is not None:
+                if role == "assistant" and pending_reasoning:
+                    converted_msg["reasoning_content"] = pending_reasoning
+                    pending_reasoning = ""
+                if item.get("reasoning_content") and not converted_msg.get("reasoning_content"):
+                    converted_msg["reasoning_content"] = item["reasoning_content"]
+                messages.append(converted_msg)
 
     return messages
 
@@ -350,39 +478,11 @@ def parse_responses_usage(data: Any) -> Optional[Dict[str, int]]:
     if not isinstance(data, dict):
         return None
 
-    # Responses API 流式完成事件
-    if data.get("type") == "response.completed":
-        usage = data.get("response", {}).get("usage", {})
-        if usage:
-            prompt = usage.get("input_tokens", 0)
-            completion = usage.get("output_tokens", 0)
-            total = usage.get("total_tokens", 0) or (prompt + completion)
-            # Responses API 的缓存命中字段位于 input_tokens_details，需要和普通 token 同步回传。
-            cache_usage = extract_cache_usage(usage)
-            return {
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "total_tokens": total,
-                **cache_usage,
-            }
-
-    # 非流式响应
-    usage = data.get("usage")
-    if usage:
-        prompt = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
-        completion = usage.get("output_tokens") or usage.get("completion_tokens") or 0
-        total = usage.get("total_tokens") or (prompt + completion)
-        # 非流式 Responses API 同样携带 input_tokens_details.cached_tokens，这里避免只解析 token 总数。
-        cache_usage = extract_cache_usage(usage)
-        if prompt or completion or cache_usage["cached_tokens"] or cache_usage["cache_creation_tokens"]:
-            return {
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "total_tokens": total,
-                **cache_usage,
-            }
-
-    return None
+    response = data.get("response") if data.get("type") in RESPONSES_TERMINAL_EVENTS else data
+    if not isinstance(response, dict) or not response.get("usage"):
+        return None
+    usage = normalize_responses_usage(response["usage"])
+    return usage if any(usage.values()) else None
 
 
 # ============================================================
@@ -402,24 +502,46 @@ async def responses_handler(
     将 Responses API 请求转换为 Chat Completions 格式，调用内部处理器
     """
     from routes.deps import get_model_handler
+    from .passthrough import build_lightweight_dialect_request, estimate_native_payload_tokens
+    from .router import clear_request_body_cache, consume_request_json
 
-    native_body: Dict[str, Any] = await request.json()
+    native_body: Dict[str, Any] = await consume_request_json(request)
+    headers = dict(request.headers)
 
-    # 转换为 RequestModel
-    request_model = await parse_responses_request(native_body, {}, {})
+    lightweight_request = build_lightweight_dialect_request("openai-responses", native_body, {})
+    if lightweight_request is not None:
+        request_model = lightweight_request
+        estimated_tokens = estimate_native_payload_tokens(native_body)
+
+        async def _parse_canonical():
+            return await parse_responses_request(native_body, {}, headers)
+
+        canonical_factory = _parse_canonical
+    else:
+        request_model = await parse_responses_request(native_body, {}, headers)
+        estimated_tokens = None
+        canonical_factory = None
 
     model_handler = get_model_handler()
-
-    # 调用内部处理器，传递原始 payload 用于透传判断
-    return await model_handler.request_model(
-        request_model,
-        api_index,
-        background_tasks,
-        dialect_id="openai-responses",
-        original_payload=native_body,
-        original_headers=dict(request.headers),
-        raw_request=request,
-    )
+    try:
+        extra_kwargs: Dict[str, Any] = {}
+        if canonical_factory is not None:
+            extra_kwargs["canonical_request_factory"] = canonical_factory
+            extra_kwargs["estimated_prompt_tokens"] = estimated_tokens
+        return await model_handler.request_model(
+            request_model,
+            api_index,
+            background_tasks,
+            dialect_id="openai-responses",
+            original_payload=native_body,
+            original_headers=headers,
+            raw_request=request,
+            **extra_kwargs,
+        )
+    finally:
+        clear_request_body_cache(request)
+        native_body = None
+        canonical_factory = None
 
 
 async def responses_subpath_handler(
@@ -437,14 +559,16 @@ async def responses_subpath_handler(
     """
     from core.error_response import openai_error_response
     from routes.deps import get_model_handler
+    from .router import clear_request_body_cache, consume_request_json
 
     try:
-        native_body: Dict[str, Any] = await request.json()
+        native_body: Dict[str, Any] = await consume_request_json(request)
     except Exception:
         native_body = {}
 
     model = native_body.get("model")
     if not isinstance(model, str) or not model.strip():
+        clear_request_body_cache(request)
         return openai_error_response("Missing required parameter: model", 400)
 
     request_model = RequestModel(
@@ -454,17 +578,21 @@ async def responses_subpath_handler(
     )
 
     model_handler = get_model_handler()
-    return await model_handler.request_model(
-        request_model,
-        api_index,
-        background_tasks,
-        endpoint=request.url.path,
-        dialect_id="openai-responses",
-        original_payload=native_body,
-        original_headers=dict(request.headers),
-        raw_request=request,
-        passthrough_only=True,
-    )
+    try:
+        return await model_handler.request_model(
+            request_model,
+            api_index,
+            background_tasks,
+            endpoint=request.url.path,
+            dialect_id="openai-responses",
+            original_payload=native_body,
+            original_headers=dict(request.headers),
+            raw_request=request,
+            passthrough_only=True,
+        )
+    finally:
+        clear_request_body_cache(request)
+        native_body = None
 
 
 # ============================================================
@@ -481,7 +609,7 @@ def _create_responses_stream_renderer():
 # 透传 stream_mode：Responses 原生流式 <-> 非流式
 # ============================================================
 
-_RESPONSES_TERMINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
+_RESPONSES_TERMINAL_EVENTS = (*RESPONSES_TERMINAL_EVENTS, "response.failed")
 
 
 async def assemble_responses_stream(stream_generator) -> Dict[str, Any]:

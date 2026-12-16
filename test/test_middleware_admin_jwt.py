@@ -129,11 +129,14 @@ def test_missing_admin_mapping_fails_closed(gateway, entries):
     gateway.state.api_list = [entry['api'] for entry in entries]
 
 
-def test_single_key_admin_fallback_matches_existing_auth_contract(gateway):
+def test_single_key_requires_explicit_admin_role(gateway):
     entries = [{'api': 'single-fixture-key'}]
     gateway.state.api_keys_db = entries
     gateway.state.config['api_keys'] = entries
     gateway.state.api_list = ['single-fixture-key']
+    response = call(gateway, jwt.issue_jwt({'role': 'admin'}))
+    assert response.status_code == 403
+    entries[0]['role'] = 'admin'
     response = call(gateway, jwt.issue_jwt({'role': 'admin'}))
     assert response.status_code == 200
     assert response.json()['stats_key'] == 'single-fixture-key'

@@ -26,7 +26,7 @@ def legacy_hash(password="fixture-password", iterations=120_000):
     return f"pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}${base64.b64encode(digest).decode()}"
 
 
-@pytest.mark.parametrize("password", ["", "fixture-password", "密" * 4096])
+@pytest.mark.parametrize("password", ["", "fixture-password", "密" * 256])
 def test_password_storage_and_length_boundary_round_trip(password):
     stored = security.hash_password(password, iterations=1)
     assert security.verify_password(password, stored)
@@ -37,7 +37,7 @@ def test_legacy_hash_remains_compatible():
     assert security.verify_password("fixture-password", legacy_hash())
 
 
-@pytest.mark.parametrize("password", [None, 7, True, b"password", [], "x" * 4097])
+@pytest.mark.parametrize("password", [None, 7, True, b"password", [], "x" * 257])
 def test_password_type_and_length_rejected_before_hashing(monkeypatch, password):
     pbkdf = Mock(side_effect=AssertionError("must not hash invalid input"))
     monkeypatch.setattr(security.hashlib, "pbkdf2_hmac", pbkdf)
@@ -126,8 +126,20 @@ async def test_header_precedence_cannot_be_masked_by_credentials(headers, scheme
     assert await _extract_token(request, credentials) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, value", [(b"authorization", b"Bearer key"), (b"x-api-key", b"key")])
+async def test_repeated_credentials_are_rejected_by_all_entry_points(name, value):
+    from starlette.requests import Request
+    from core.middleware import get_api_key_from_headers
+
+    headers = [(name, value), (name, value + b"2")]
+    assert get_api_key_from_headers(headers) is None
+    assert await _extract_token(Request({"type": "http", "headers": headers})) is None
+
+
 @pytest.fixture
 def login_app(monkeypatch):
+    monkeypatch.setattr(auth, "_LOGIN_FAILURES", {})
     app = FastAPI()
     app.state.config = {"api_keys": [{"api": "fixture-key", "role": "admin"}]}
     app.state.api_list = []
@@ -135,7 +147,9 @@ def login_app(monkeypatch):
     for module in (auth, setup):
         monkeypatch.setattr(module, "get_app", lambda: app)
         monkeypatch.setattr(module, "DISABLE_DATABASE", False)
-        monkeypatch.setattr(module, "ensure_initialized", AsyncMock())
+    monkeypatch.setattr(auth, "ensure_initialized", AsyncMock())
+    monkeypatch.setattr(setup, "_has_existing_config_file", lambda: False)
+    monkeypatch.setenv("CONFIG_STORAGE", "file")
     monkeypatch.setattr(auth, "get_admin_user", AsyncMock(return_value=user))
     monkeypatch.setattr(setup, "_get_admin_user", AsyncMock(return_value=user))
     monkeypatch.setattr(setup, "_create_admin_user", AsyncMock(side_effect=AssertionError("unexpected DB write")))
@@ -148,8 +162,8 @@ def login_app(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/auth/login", "/setup/login", "/setup/init"])
-@pytest.mark.parametrize("password", ["x" * 4097, None, 123, True, ["password"]])
+@pytest.mark.parametrize("path", ["/auth/login", "/setup/init"])
+@pytest.mark.parametrize("password", ["x" * 257, None, 123, True, ["password"]])
 async def test_all_password_http_entries_reject_bad_input(login_app, path, password):
     body = {"username": "owner", "password": password, "confirm_password": password}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=login_app), base_url="http://test") as client:
@@ -157,11 +171,11 @@ async def test_all_password_http_entries_reject_bad_input(login_app, path, passw
     assert response.status_code == 422
     assert any(error["loc"][-1] == "password" for error in response.json()["detail"])
     if isinstance(password, str):
-        assert "4096" in str(response.json()["detail"])
+        assert "256" in str(response.json()["detail"])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/auth/login", "/setup/login", "/setup/init"])
+@pytest.mark.parametrize("path", ["/auth/login", "/setup/init"])
 async def test_wrong_username_still_hashes_at_every_login_entry(login_app, monkeypatch, path):
     verify = Mock(wraps=security.verify_password)
     monkeypatch.setattr(security, "verify_password", verify)
@@ -172,22 +186,23 @@ async def test_wrong_username_still_hashes_at_every_login_entry(login_app, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/auth/login", "/setup/login"])
+@pytest.mark.parametrize("path", ["/auth/login"])
 async def test_successful_legacy_login(login_app, path):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=login_app), base_url="http://test") as client:
         response = await client.post(path, json={"username": "owner", "password": "fixture-password"})
     assert response.status_code == 200
-    assert response.json()["admin_api_key"] == "fixture-key"
+    assert response.json()["access_token"] == "fixture-jwt"
+    assert "admin_api_key" not in response.json()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/auth/login", "/setup/login"])
+@pytest.mark.parametrize("path", ["/auth/login"])
 async def test_maximum_password_length_can_login(login_app, monkeypatch, path):
     password = "密" * security.MAX_PASSWORD_INPUT_CHARS
     user = SimpleNamespace(username="owner", password_hash=security.hash_password(password, iterations=1))
     monkeypatch.setattr(auth, "get_admin_user", AsyncMock(return_value=user))
     monkeypatch.setattr(setup, "_get_admin_user", AsyncMock(return_value=user))
-    # The same boundary is accepted for creation as for both login routes.
+    assert security.MAX_PASSWORD_INPUT_CHARS == 256
     setup.SetupInitRequest(username="owner", password=password, confirm_password=password)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=login_app), base_url="http://test") as client:
         response = await client.post(path, json={"username": "owner", "password": password})
@@ -195,9 +210,25 @@ async def test_maximum_password_length_can_login(login_app, monkeypatch, path):
 
 
 @pytest.mark.asyncio
+async def test_login_hardening_preserves_lockout_and_never_returns_admin_key(login_app, monkeypatch):
+    verify = Mock(wraps=security.verify_password)
+    monkeypatch.setattr(security, "verify_password", verify)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=login_app), base_url="http://test") as client:
+        for _ in range(auth.MAX_LOGIN_FAILURES):
+            response = await client.post("/auth/login", json={"username": "wrong", "password": "fixture-password"})
+            assert response.status_code == 403
+        response = await client.post("/auth/login", json={"username": "owner", "password": "fixture-password"})
+        assert response.status_code == 429
+        assert verify.call_count == auth.MAX_LOGIN_FAILURES
+        response = await client.post("/setup/login", json={"username": "owner", "password": "fixture-password"})
+        assert response.status_code == 404  # Removed upstream endpoint stays removed.
+        assert "admin_api_key" not in response.json()
+
+
+@pytest.mark.asyncio
 async def test_confirmation_password_length_is_also_bounded(login_app):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=login_app), base_url="http://test") as client:
-        response = await client.post("/setup/init", json={"username": "owner", "password": "fixture-password", "confirm_password": "x" * 4097})
+        response = await client.post("/setup/init", json={"username": "owner", "password": "fixture-password", "confirm_password": "x" * 257})
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"][-1] == "confirm_password"
 
@@ -206,9 +237,9 @@ async def test_confirmation_password_length_is_also_bounded(login_app):
 async def test_create_helper_reports_invalid_password_as_4xx(monkeypatch):
     monkeypatch.setattr(setup, "DISABLE_DATABASE", False)
     with pytest.raises(HTTPException) as error:
-        await setup._create_admin_user("owner", "x" * 4097, "secret")
+        await setup._create_admin_user("owner", "x" * 257, "secret")
     assert error.value.status_code == 400
-    assert "4096" in error.value.detail
+    assert "256" in error.value.detail
 
 
 @pytest.mark.asyncio

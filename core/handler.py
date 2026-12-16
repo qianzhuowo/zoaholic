@@ -34,7 +34,7 @@ from fastapi import HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
-from core.log_config import logger, mask_secret
+from core.log_config import logger
 from core.streaming import LoggingStreamingResponse
 from core.request import get_payload
 from core.response import fetch_response, fetch_response_stream, check_response
@@ -46,7 +46,15 @@ from core.models import (
     ModerationRequest,
     EmbeddingRequest,
 )
-from core.utils import get_engine, get_model_dict, provider_api_circular_list, truncate_for_logging, is_local_api_key
+from core.utils import (
+    get_engine,
+    get_model_dict,
+    provider_api_circular_list,
+    truncate_for_logging,
+    is_local_api_key,
+    is_valid_model_name,
+    scrub_sensitive_error_text,
+)
 from core.routing import get_right_order_providers
 from core.byok import get_byok_real_key, get_byok_template_key, is_byok_provider
 from core.error_response import openai_error_response
@@ -363,12 +371,45 @@ def get_preference(
     return timeout_value
 
 
-def _clone_request_data_for_channel_attempt(request_data: Any) -> Any:
-    """为单个 provider 尝试复制请求对象。"""
-    # 修改原因：channel_inbound 在 provider 已选定后执行，若直接修改 request_data，失败重试到下一个 provider 时会继承上一个渠道的修改。
-    # 修改方式：每次 provider 尝试前优先用 Pydantic model_copy(deep=True) 深拷贝，请求对象不支持时回退到 copy.deepcopy，失败时再使用原对象。
-    # 目的：让渠道入站拦截器的修改尽量局限于当前渠道尝试，避免跨渠道重试污染。
+def _clone_request_data_for_channel_attempt(request_data: Any, deep: bool = False) -> Any:
+    """为单个 provider 尝试复制请求对象骨架，底层大文本字符串保持引用共享。"""
     try:
+        if not deep:
+            if hasattr(request_data, "model_copy"):
+                return request_data.model_copy(deep=False)
+            if isinstance(request_data, dict):
+                return dict(request_data)
+            return copy.copy(request_data)
+
+        if isinstance(request_data, RequestModel):
+            cloned_msgs = []
+            for msg in request_data.messages:
+                if hasattr(msg, "model_copy"):
+                    content = getattr(msg, "content", None)
+                    if isinstance(content, list):
+                        cloned_items = [
+                            item.model_copy(deep=False)
+                            if hasattr(item, "model_copy")
+                            else (dict(item) if isinstance(item, dict) else item)
+                            for item in content
+                        ]
+                        cloned_msgs.append(msg.model_copy(update={"content": cloned_items}, deep=False))
+                    else:
+                        cloned_msgs.append(msg.model_copy(deep=False))
+                elif isinstance(msg, dict):
+                    m_copy = dict(msg)
+                    if isinstance(m_copy.get("content"), list):
+                        m_copy["content"] = [dict(x) if isinstance(x, dict) else x for x in m_copy["content"]]
+                    cloned_msgs.append(m_copy)
+                else:
+                    cloned_msgs.append(msg)
+            updates: Dict[str, Any] = {"messages": cloned_msgs}
+            if getattr(request_data, "tools", None) is not None:
+                updates["tools"] = copy.deepcopy(request_data.tools)
+            if getattr(request_data, "extra_body", None) is not None:
+                updates["extra_body"] = copy.deepcopy(request_data.extra_body)
+            return request_data.model_copy(update=updates, deep=False)
+
         if hasattr(request_data, "model_copy"):
             return request_data.model_copy(deep=True)
         if hasattr(request_data, "copy"):
@@ -566,6 +607,8 @@ class ModelRequestHandler:
         force_api_key: Optional[str] = None,
         override_auto_retry: Optional[bool] = None,
         override_timeout: Optional[int] = None,
+        canonical_request_factory: Optional[Callable[[], Any]] = None,
+        estimated_prompt_tokens: Optional[int] = None,
     ) -> Response:
         """
         处理模型请求
@@ -585,7 +628,18 @@ class ModelRequestHandler:
             响应对象
         """
         config = self.app.state.config
-        request_model_name = request_data.model
+        request_model_name = str(request_data.model or "")
+        if not is_valid_model_name(request_model_name):
+            raise HTTPException(status_code=400, detail="Invalid model name")
+        _canonical_materialized = canonical_request_factory is None
+
+        async def _ensure_canonical_request() -> Any:
+            nonlocal request_data, _canonical_materialized, canonical_request_factory
+            if not _canonical_materialized and canonical_request_factory is not None:
+                request_data = await canonical_request_factory()
+                _canonical_materialized = True
+                canonical_request_factory = None
+            return request_data
 
         # ── override 模式：跳过用户限速和全局路由（测试/直接调用场景） ──
         if override_providers is not None:
@@ -616,9 +670,14 @@ class ModelRequestHandler:
                     from core.middleware import request_info
                     _ri = request_info.get()
                     _client_ip = _ri.get('client_ip', '') if _ri else ''
+                    if quota_registry.is_exhausted(final_api_key):
+                        raise HTTPException(status_code=429, detail="Quota exhausted, please check your account.")
                     reject_reason = quota_registry.check(final_api_key, request_model_name, client_ip=_client_ip)
                     if reject_reason:
                         raise HTTPException(status_code=429, detail=reject_reason)
+                paid_states = getattr(self.app.state, "paid_api_keys_states", None)
+                if paid_states and safe_get(paid_states, final_api_key, "enabled", default=None) is False:
+                    raise HTTPException(status_code=429, detail="Balance is insufficient, please check your account.")
                 await self.app.state.user_api_keys_rate_limit[final_api_key].next(request_model_name)
             except HTTPException:
                 raise
@@ -633,12 +692,22 @@ class ModelRequestHandler:
                 default=safe_get(config, "preferences", "SCHEDULING_ALGORITHM", default="fixed_priority")
             )
 
-            request_total_tokens = 0
-            if request_data and isinstance(request_data, RequestModel):
-                for message in request_data.messages:
-                    if message.content and isinstance(message.content, str):
-                        request_total_tokens += len(message.content)
-            request_total_tokens = int(request_total_tokens / 4)
+            if not _canonical_materialized and estimated_prompt_tokens is not None:
+                request_total_tokens = int(estimated_prompt_tokens)
+            else:
+                request_total_tokens = 0
+                if request_data and isinstance(request_data, RequestModel):
+                    for message in request_data.messages:
+                        if isinstance(message.content, str):
+                            request_total_tokens += len(message.content)
+                        elif isinstance(message.content, list):
+                            for part in message.content:
+                                part_text = getattr(part, "text", None) if not isinstance(part, dict) else part.get("text")
+                                if part_text:
+                                    request_total_tokens += len(part_text)
+                request_total_tokens = int(request_total_tokens / 4)
+            if info is not None and request_total_tokens > 0:
+                info["_estimated_prompt_tokens"] = request_total_tokens
 
             matching_providers = await get_right_order_providers(
                 request_model_name, config, api_index, scheduling_algorithm, 
@@ -678,6 +747,8 @@ class ModelRequestHandler:
 
         status_code = 500
         error_message = ""
+        has_upstream_attempt = False
+        consecutive_preflight_skips = 0
 
         index = 0  # 渠道游标，可在同优先级组内回退。
         attempts = 0  # 请求级计数只增不减，不能随游标或候选列表重置。
@@ -755,15 +826,28 @@ class ModelRequestHandler:
             config, 'api_keys', api_index, 'preferences', 'enabled_plugins',
             default=None
         ) if not override_providers else None
+        _is_client_disconnected = getattr(raw_request, "is_disconnected", None) if raw_request is not None else None
         try:
-            from core.plugins.interceptors import apply_inbound_interceptors
-            request_data = await apply_inbound_interceptors(
-                request_data, raw_request, _interceptor_api_key_info, _key_enabled_plugins
-            )
+            from core.plugins.interceptors import apply_inbound_interceptors, has_active_inbound_interceptors
+            if has_active_inbound_interceptors(_key_enabled_plugins):
+                request_data = await _ensure_canonical_request()
+                request_data = await apply_inbound_interceptors(
+                    request_data, raw_request, _interceptor_api_key_info, _key_enabled_plugins
+                )
         except HTTPException:
             raise
         except Exception as _inbound_err:
             logger.warning(f"Inbound interceptors error: {_inbound_err}")
+        finally:
+            if raw_request is not None:
+                if hasattr(raw_request, "_body"):
+                    raw_request._body = b""
+                if hasattr(raw_request, "_json"):
+                    try:
+                        delattr(raw_request, "_json")
+                    except Exception:
+                        raw_request._json = None
+                raw_request = None
 
         retry_count = _calc_retry_count(matching_providers)
         max_attempts = min(num_matching_providers + retry_count, 500)  # 绝对上限防死循环
@@ -793,7 +877,7 @@ class ModelRequestHandler:
                 max_attempts = min(500, attempts + len(matching_providers) + _calc_retry_count(matching_providers))
 
         async def _leave_virtual_route():
-            nonlocal matching_providers, num_matching_providers, index, _left_virtual_route
+            nonlocal matching_providers, num_matching_providers, index, _left_virtual_route, consecutive_preflight_skips
             if not _is_virtual_route or _left_virtual_route or override_providers or attempts >= 500:
                 return False
             _left_virtual_route = True
@@ -813,6 +897,7 @@ class ModelRequestHandler:
             )
             num_matching_providers = len(matching_providers)
             index = 0
+            consecutive_preflight_skips = 0
             _accept_regular_route()
             return bool(matching_providers)
 
@@ -833,6 +918,17 @@ class ModelRequestHandler:
                 break
             # 即使候选全被跳过，也让取消请求和其他任务有机会执行。
             await asyncio.sleep(0)
+            if current_retry_count > 0 and _is_client_disconnected is not None:
+                try:
+                    if await _is_client_disconnected():
+                        logger.info(
+                            f"Client disconnected before retry #{current_retry_count} for {request_model_name}, aborting retry loop"
+                        )
+                        raise asyncio.CancelledError()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
             attempts += 1
             current_index = index % num_matching_providers
             index += 1
@@ -847,6 +943,9 @@ class ModelRequestHandler:
             # 修改方式：本次请求内失败次数 >= 该 provider 可用 key 数 → 直接跳过。
             # 目的：每个 provider 在一次请求内最多尝试「可用 key 数」次，然后强制降级。
             if not provider_is_byok and _provider_attempt_counts.get(provider_name, 0) >= _provider_key_slots(provider):
+                consecutive_preflight_skips += 1
+                if not _is_virtual_route and consecutive_preflight_skips >= num_matching_providers:
+                    break
                 continue
 
             # 检查是否所有 API 密钥都被速率限制
@@ -861,10 +960,17 @@ class ModelRequestHandler:
             # 目的：避免 "*" 被本地限流、冷却或禁用逻辑当成真实 provider key 处理。
             if not override_providers and provider_circular_list and not provider_is_byok:
                 if await provider_circular_list.is_all_rate_limited(original_model):
-                    error_message = "All API keys are rate limited and stop auto retry!"
+                    if not has_upstream_attempt:
+                        status_code = 503
+                        error_message = "No available upstream API keys at the moment (all keys are rate limited or cooling down)"
+                    consecutive_preflight_skips += 1
                     if num_matching_providers == 1:
                         if await _leave_virtual_route():
                             continue
+                        logger.warning(
+                            "Upstream key pool exhausted for model %s (provider=%s), returning %s",
+                            request_model_name, provider_name, status_code,
+                        )
                         break
                     # 虚拟路由：检查同 priority group 是否全部耗尽
                     if _is_virtual_route:
@@ -891,25 +997,63 @@ class ModelRequestHandler:
                         if grp_end >= num_matching_providers:
                             if await _leave_virtual_route():
                                 continue
+                            logger.warning(
+                                "Upstream key pool exhausted across virtual route for model %s, returning %s",
+                                request_model_name, status_code,
+                            )
                             break
                         index = grp_end
+                        continue
+                    if consecutive_preflight_skips >= num_matching_providers:
+                        if await _leave_virtual_route():
+                            continue
+                        logger.warning(
+                            "Upstream key pool exhausted across all %d providers for model %s, returning %s",
+                            num_matching_providers, request_model_name, status_code,
+                        )
+                        break
                     continue
 
-            # 不可用渠道不复制请求体，也不执行渠道入站插件。
-            attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
-            try:
-                from core.plugins.interceptors import apply_channel_inbound_interceptors
-                provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
-                attempt_request_data = await apply_channel_inbound_interceptors(
-                    attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+            consecutive_preflight_skips = 0
+
+            passthrough_ctx = None
+            if dialect_id and original_payload is not None and isinstance(request_data, RequestModel):
+                from core.dialects.passthrough import evaluate_passthrough
+                passthrough_ctx = await evaluate_passthrough(
+                    dialect_id=dialect_id,
+                    original_payload=original_payload,
+                    original_headers=original_headers or {},
+                    target_provider=provider,
+                    request_model=request_model_name,
                 )
-            # 修改原因：渠道级插件的 HTTPException 需要像 Key 级入站拦截器一样直接返回给客户端。
-            # 修改方式：HTTPException 原样上抛（不进入 provider 重试），其它异常保持原有的记录后继续。
-            # 目的：与入站阶段的异常语义对齐，避免渠道级 reject 被静默忽略。
-            except HTTPException:
-                raise
-            except Exception as _channel_inbound_err:
-                logger.warning(f"Channel inbound interceptors error for provider {provider_name}: {_channel_inbound_err}")
+
+            # passthrough_only 前置拦截：不兼容渠道在克隆请求体和执行插件前直接跳过。
+            if passthrough_only and not (passthrough_ctx and passthrough_ctx.enabled):
+                error_message = f"Endpoint {endpoint} requires passthrough mode, but provider {provider_name} is not compatible"
+                status_code = 501
+                continue
+
+            provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
+            from core.plugins.interceptors import (
+                apply_channel_inbound_interceptors,
+                has_active_channel_inbound_interceptors,
+            )
+            has_channel_inbound = has_active_channel_inbound_interceptors(provider_enabled_plugins)
+            if not (passthrough_ctx and passthrough_ctx.enabled) or has_channel_inbound:
+                request_data = await _ensure_canonical_request()
+
+            attempt_request_data = _clone_request_data_for_channel_attempt(
+                request_data, deep=has_channel_inbound
+            )
+            if has_channel_inbound:
+                try:
+                    attempt_request_data = await apply_channel_inbound_interceptors(
+                        attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+                    )
+                except HTTPException:
+                    raise
+                except Exception as _channel_inbound_err:
+                    logger.warning(f"Channel inbound interceptors error for provider {provider_name}: {_channel_inbound_err}")
 
             original_request_model = (original_model, attempt_request_data.model)
             
@@ -1001,26 +1145,12 @@ class ModelRequestHandler:
             except Exception:
                 pass
 
+            # 每次尝试独立记录，选取 Key 前失败时不能沿用上一条记录。
+            attempt_info = self.request_info_getter()
+            attempt_info["provider_key_index"] = None
+            attempt_info["_used_api_key"] = None
             try:
-                passthrough_ctx = None
-                if dialect_id and original_payload is not None and isinstance(attempt_request_data, RequestModel):
-                    from core.dialects.passthrough import evaluate_passthrough
-                    passthrough_ctx = await evaluate_passthrough(
-                        dialect_id=dialect_id,
-                        original_payload=original_payload,
-                        original_headers=original_headers or {},
-                        target_provider=provider,
-                        request_model=request_model_name,
-                    )
-
-                # passthrough_only 前置拦截：如果该端点仅支持透传，
-                # 但当前 provider 与入口方言不匹配（透传未启用），
-                # 直接跳过该 provider，不发送任何真实上游请求。
-                if passthrough_only and not (passthrough_ctx and passthrough_ctx.enabled):
-                    error_message = f"Endpoint {endpoint} requires passthrough mode, but provider {provider_name} is not compatible"
-                    status_code = 501
-                    continue
-
+                has_upstream_attempt = True
                 process_fn = process_request_passthrough if (passthrough_ctx and passthrough_ctx.enabled) else process_request
                 # 修改原因：只有 BYOK provider 才应使用请求中的真实上游 key；普通 provider 仍按配置 key pool 轮换。
                 # 修改方式：按当前 provider 是否为 BYOK provider 计算 effective_force_api_key，并传给普通和透传路径。
@@ -1082,8 +1212,13 @@ class ModelRequestHandler:
                 else:
                     full_error = str(e)
 
+                _secret_candidates = [attempt_info.get("_used_api_key"), byok_real_key]
+                full_error = scrub_sensitive_error_text(full_error, _secret_candidates)
+
+                key_index = attempt_info.get("provider_key_index")
                 retry_path.append({
                     "provider": provider_name,
+                    "provider_key_index": key_index,
                     "error": full_error[:2000],  # 增加错误信息长度限制到 2000 字符
                     "status_code": None  # 稍后更新
                 })
@@ -1124,14 +1259,20 @@ class ModelRequestHandler:
                 elif isinstance(e, HTTPException):
                     status_code = e.status_code
                     # 错误解析应尽量由各渠道适配器完成，这里只做通用兜底。
-                    error_message = str(getattr(e, "detail", None) or str(e))
+                    error_message = scrub_sensitive_error_text(
+                        str(getattr(e, "detail", None) or str(e)),
+                        _secret_candidates,
+                    )
                 else:
                     status_code = 500  # Internal Server Error
-                    error_message = str(e) or f"Unknown error: {e.__class__.__name__}"
+                    error_message = scrub_sensitive_error_text(
+                        str(e) or f"Unknown error: {e.__class__.__name__}",
+                        _secret_candidates,
+                    )
                     # 修改原因：该分支此前完全静默，尝试期抛出的非 HTTP/非网络异常（如转换器
                     # RecursionError、payload 解析错误）只把 str(e) 写进 500 响应体，不落任何日志，
                     # 下游反馈 500 时无法定位是哪个渠道哪次尝试抛的什么异常。
-                    # 修改方式：补记渠道、模型、异常类型与消息，附带完整堆栈。
+                    # 下方统一记录脱敏后的异常堆栈，避免 exc_info 重复输出原始凭据。
                     # 目的：任何尝试期异常 500 都可以从日志追溯到具体渠道与异常源头。
                     logger.error(
                         "[attempt_error] provider=%s model=%s exception=%s: %s",
@@ -1139,7 +1280,6 @@ class ModelRequestHandler:
                         request_model_name,
                         type(e).__name__,
                         error_message[:300],
-                        exc_info=True,
                     )
 
                 # ── CDN/WAF 误判修正 ──
@@ -1195,12 +1335,11 @@ class ModelRequestHandler:
                 # ★ 修复：优先从 request_info 获取本次实际使用的 api_key，
                 # 避免并发场景下 after_next_current() 返回其他请求的 key，
                 # 导致冷却/禁用操作作用在错误的 key 上。
-                _current_info_for_key = self.request_info_getter()
                 # 修改原因：provider_api_circular_list 已不再自动创建缺失 provider 的 key 池。
                 # 修改方式：用 get 复用当前渠道循环列表；只有列表存在时才回退读取 after_next_current。
                 # 目的：错误处理路径仍能定位实际 key，同时避免缺失渠道名生成空对象。
                 channel_circular_list = provider_api_circular_list.get(channel_id)
-                current_api = _current_info_for_key.get("_used_api_key")
+                current_api = attempt_info.get("_used_api_key")
                 if not current_api and channel_circular_list:
                     current_api = await channel_circular_list.after_next_current()
 
@@ -1223,7 +1362,7 @@ class ModelRequestHandler:
 
                 # 已提交流的中途错误已由 record_stream_failure 按同一规则处理实际 key，这里不再重复禁用；
                 # 置位后渠道级重建仍按“禁用后剩余 key 数”判断。
-                key_rule_disabled_current = bool(_current_info_for_key.get("_stream_error_handled"))
+                key_rule_disabled_current = bool(attempt_info.get("_stream_error_handled"))
                 # ── 应用 Key Rules 规则：冷却 / 禁用 ──
                 if _rule_result and current_api and channel_circular_list and not is_current_byok_request and not key_rule_disabled_current:
                     _duration = _rule_result.get("duration", 0)
@@ -1302,6 +1441,7 @@ class ModelRequestHandler:
                     _accept_regular_route()
                     # 重建后不清除已用次数；普通路由不重新进入虚拟链路。
                     index = 0
+                    consecutive_preflight_skips = 0
                 # 未重建时游标正常前进，再次命中渠道时由 key pool 轮换 key。
 
                 # 有些错误并没有请求成功，所以需要删除请求记录
@@ -1344,12 +1484,10 @@ class ModelRequestHandler:
                 if "<head><title>413 Request Entity Too Large</title></head>" in error_message:
                     status_code = 429
 
-                # 修改原因：失败日志不能输出真实上游 key（会落入 journal / 后台日志）。
-                # 修改方式：BYOK 请求只打印模板身份，普通请求打印脱敏后的 key，仍可区分是哪把 key。
-                log_api_key = byok_template_key if (byok_real_key and is_byok_provider(provider)) else mask_secret(current_api)
-                logger.error(f"Error {status_code} with provider {channel_id} API key: {log_api_key}: {error_message}")
+                key_label = f"#{key_index + 1}" if key_index is not None else "unknown"
+                logger.error(f"Error {status_code} with provider {channel_id} Key {key_label}: {error_message}")
                 import traceback
-                logger.error(f"[traceback] {traceback.format_exc()}")
+                logger.error(scrub_sensitive_error_text(traceback.format_exc(), _secret_candidates))
 
                 # 更新重试路径中的状态码
                 if retry_path:
@@ -1374,13 +1512,8 @@ class ModelRequestHandler:
                     retry_enabled = False
 
                 # 特定场景禁止重试：
-                # 1. 图像生成失败（no image was generated）通常是内容审核或模型能力问题，重试无效且增加负载
+                # 图像生成失败（no image was generated）通常是内容审核或模型能力问题，重试无效且增加负载
                 if "no image was generated" in error_message.lower():
-                    retry_enabled = False
-                
-                # 2. 图像模型遇到 429，通常意味着高并发触发了严格配额，重试会放大负载
-                is_image_model = "-image" in request_model_name.lower() or "image-generation" in request_model_name.lower()
-                if is_image_model and status_code == 429:
                     retry_enabled = False
 
                 # 若还有剩余尝试次数，则进行自动重试
@@ -1469,7 +1602,9 @@ class ModelRequestHandler:
         # 修改原因：所有重试失败时旧逻辑把 provider 写成 None，丢失最后一次尝试的渠道。
         # 修改方式：复用失败字段补全 helper，只在 provider_id 和 model 缺失时补写它们。
         # 目的：让重试耗尽后的日志至少保留最后失败渠道和原始请求模型。
-        _fill_failure_provider_info(current_info, provider_name, request_model_name)
+        # 预检跳过的渠道没有使用 Key，列表中的渠道和序号必须来自同一次尝试。
+        last_provider = retry_path[-1]["provider"] if retry_path else provider_name
+        _fill_failure_provider_info(current_info, last_provider, request_model_name)
         # 记录最终的重试信息
         if retry_path:
             current_info["retry_path"] = json.dumps(retry_path, ensure_ascii=False)

@@ -16,6 +16,7 @@ from starlette.responses import Response
 
 from core.byok import get_byok_real_key, is_byok_provider
 from core.json_utils import json_dumps_bytes
+from core.key_pool import configured_key_index
 from core.log_config import logger
 from core.models import RequestModel
 from core.request import get_payload
@@ -190,6 +191,21 @@ def _filter_passthrough_headers(original_headers: Optional[Dict[str, str]],
     return result
 
 
+_MAX_SSE_EVENT_BUFFER_CHARS = 16 * 1024 * 1024
+
+
+def _find_last_sse_event_boundary(buf: str) -> int:
+    """返回缓冲区中最后一个完整 SSE 事件分隔符（\\n\\n 或 \\r\\n\\r\\n）之后的切分下标；未闭合返回 0。"""
+    idx_lf = buf.rfind("\n\n")
+    end_lf = (idx_lf + 2) if idx_lf != -1 else 0
+    idx_crlf = buf.rfind("\r\n\r\n")
+    end_crlf = (idx_crlf + 4) if idx_crlf != -1 else 0
+    # 兼容混合换行 \r\n\n
+    idx_mixed = buf.rfind("\r\n\n")
+    end_mixed = (idx_mixed + 3) if idx_mixed != -1 else 0
+    return max(end_lf, end_crlf, end_mixed)
+
+
 async def _fetch_passthrough_stream(
     client,
     url,
@@ -210,7 +226,7 @@ async def _fetch_passthrough_stream(
     
     读取超时遵循渠道配置；心跳只维持下游连接，不延长上游读取期限。
     """
-    from .response import _log_upstream_request, _apply_response_path_interceptors
+    from .response import _log_upstream_request, _apply_response_path_interceptors, release_stream_request_buffer
     _log_upstream_request(url, payload)
     
     stream_timeout = httpx.Timeout(
@@ -221,8 +237,11 @@ async def _fetch_passthrough_stream(
     )
     
     json_payload = await asyncio.to_thread(json_dumps_bytes, payload)
+    payload = None
     async with client.stream('POST', url, headers=headers, content=json_payload, timeout=stream_timeout) as response:
+        json_payload = None
         error_message = await check_response(response, "passthrough_stream")
+        release_stream_request_buffer(response)
         if error_message:
             # 修改原因：透传流式错误响应也要按 response → channel_outbound → key_outbound 的顺序处理。
             # 修改方式：复用 response.py 的统一返回路径 helper，并传入渠道与 Key 级插件上下文。
@@ -237,18 +256,69 @@ async def _fetch_passthrough_stream(
             yield error_message            
             return
         
-        # aiter_text 由 httpx 内部处理 UTF-8 解码（含多字节字符边界），
-        # SSE 服务端通常在每个事件后 flush，因此每个 chunk 大概率是完整的 SSE 事件。
+        content_type = (response.headers.get("content-type") or "").lower()
+        is_sse_stream = ("text/event-stream" in content_type) or ("alt=sse" in (url or "").lower())
+
+        if not is_sse_stream:
+            async for text in response.aiter_text():
+                if text:
+                    text = await _apply_response_path_interceptors(
+                        text, engine or "passthrough", model or "", is_stream=True,
+                        enabled_plugins=enabled_plugins,
+                        provider=provider,
+                        api_key_info=api_key_info,
+                        key_enabled_plugins=key_enabled_plugins,
+                    )
+                    yield text
+            return
+
+        # SSE 流按完整事件边界（\n\n / \r\n\r\n）对齐后再下发，防止单条大体积 data: JSON
+        # 被 TCP 分包切成半截碎片，导致下游重试插件误判空回或 keepalive / 错误帧插入半行中间。
+        pending = ""
         async for text in response.aiter_text():
-            if text:
-                text = await _apply_response_path_interceptors(
-                    text, engine or "passthrough", model or "", is_stream=True,
+            if not text:
+                continue
+            pending = (pending + text) if pending else text
+            cut = _find_last_sse_event_boundary(pending)
+            if cut > 0:
+                ready, pending = pending[:cut], pending[cut:]
+                ready = await _apply_response_path_interceptors(
+                    ready, engine or "passthrough", model or "", is_stream=True,
                     enabled_plugins=enabled_plugins,
                     provider=provider,
                     api_key_info=api_key_info,
                     key_enabled_plugins=key_enabled_plugins,
                 )
-                yield text
+                yield ready
+            elif len(pending) > _MAX_SSE_EVENT_BUFFER_CHARS:
+                # 超出单事件安全上限时按最后换行或整块放行，避免异常无换行流无限积压内存
+                nl = pending.rfind("\n")
+                if nl != -1:
+                    ready, pending = pending[: nl + 1], pending[nl + 1 :]
+                else:
+                    ready, pending = pending, ""
+                ready = await _apply_response_path_interceptors(
+                    ready, engine or "passthrough", model or "", is_stream=True,
+                    enabled_plugins=enabled_plugins,
+                    provider=provider,
+                    api_key_info=api_key_info,
+                    key_enabled_plugins=key_enabled_plugins,
+                )
+                yield ready
+
+        if pending:
+            if not pending.endswith("\n"):
+                pending += "\n\n"
+            elif not pending.endswith(("\n\n", "\r\n\r\n")):
+                pending += "\n"
+            pending = await _apply_response_path_interceptors(
+                pending, engine or "passthrough", model or "", is_stream=True,
+                enabled_plugins=enabled_plugins,
+                provider=provider,
+                api_key_info=api_key_info,
+                key_enabled_plugins=key_enabled_plugins,
+            )
+            yield pending
 
 
 async def _fetch_passthrough_response(
@@ -269,13 +339,14 @@ async def _fetch_passthrough_response(
     
     直接转发上游 JSON 响应，不做任何格式转换
     """
-    from .response import _log_upstream_request, _apply_response_path_interceptors
+    from .response import _log_upstream_request, _apply_response_path_interceptors, release_stream_request_buffer
     _log_upstream_request(url, payload)
     
     import time as _time
     t0 = _time.time()
     
     json_payload = await asyncio.to_thread(json_dumps_bytes, payload)
+    payload = None
     t1 = _time.time()
     logger.debug(f"[passthrough] json.dumps took {t1-t0:.3f}s")
     
@@ -292,10 +363,12 @@ async def _fetch_passthrough_response(
     # 这样可以避免先 aread() 再 decode() 带来的整包双份内存占用。
     if not enabled_plugins and not key_enabled_plugins:
         async with client.stream('POST', url, headers=headers, content=json_payload, timeout=request_timeout) as response:
+            json_payload = None
             t2 = _time.time()
             logger.debug(f"[passthrough] POST request took {t2-t1:.3f}s, status={response.status_code}")
 
             error_message = await check_response(response, "passthrough_non_stream")
+            release_stream_request_buffer(response)
             if error_message:
                 yield error_message
                 return
@@ -493,6 +566,7 @@ async def process_request_passthrough(
     # 修改方式：只有 force_api_key 与当前 BYOK 上下文真实 key 一致时才启用 BYOK 统计脱敏分支。
     # 目的：BYOK 不泄露真实 key，同时保留普通测试和直接调用的 key 定位能力。
     byok_provider_request = bool(force_api_key) and force_api_key == byok_context_key and is_byok_provider(provider)
+    circular_list = provider_api_circular_list.get(channel_id)
     if byok_provider_request:
         api_key = force_api_key
     elif force_api_key:
@@ -500,10 +574,6 @@ async def process_request_passthrough(
     elif is_local_api_key(provider["provider"]):
         api_key = provider["provider"]
     elif provider.get("api"):
-        # 修改原因：provider_api_circular_list 已改为普通 dict，读取缺失 provider 不应再创建空 key 池。
-        # 修改方式：使用 get 读取现有循环列表，缺失时返回明确的配置错误。
-        # 目的：避免透传请求路径因 provider 名不存在而产生长期驻留的空 ThreadSafeCircularList。
-        circular_list = provider_api_circular_list.get(provider["provider"])
         if not circular_list:
             raise HTTPException(status_code=404, detail=f"Provider '{provider['provider']}' API key pool not found")
         api_key = await circular_list.next(original_model)
@@ -517,6 +587,7 @@ async def process_request_passthrough(
 
     # 将实际使用的 api_key 提前存入 request_info，供重试循环精确定位出错的 key
     current_info_early["_used_api_key"] = original_api_key
+    current_info_early["provider_key_index"] = configured_key_index(circular_list, original_api_key)
     current_info_early["_is_byok_request"] = byok_provider_request
     # 修改原因：透传路径同样可能命中 OAuth 渠道，且 Codex 被动 quota 采集发生在响应读取阶段。
     # 修改方式：在透传请求早期保存 _oauth_channel_id，并按当前 provider name 解析 OAuth key_id。
@@ -658,28 +729,6 @@ async def process_request_passthrough(
     if getattr(request, "model", None):
         current_info["model"] = request.model
 
-    current_info["provider_id"] = channel_id
-    current_info["_provider_cfg"] = provider  # stream_guard key_rules 用
-    if byok_provider_request:
-        # 修改原因：BYOK 透传请求没有本地 provider key pool 索引，不能把真实上游 key 映射到 provider_key_index。
-        # 修改方式：显式写 None，覆盖测试或特殊入口中缺失初始化的 request_info。
-        # 目的：让日志和统计消费者都能明确知道本次没有本地渠道 key 索引。
-        current_info["provider_key_index"] = None
-    # 修改原因：BYOK 透传的 original_api_key 是统计占位符 "*"，不能参与本地 key 索引计算。
-    # 修改方式：仅非 BYOK 请求进入 provider_api_circular_list 索引匹配。
-    # 目的：保持 provider_key_index 为 None，防止 "*" 被当作本地上游 key 处理。
-    if original_api_key and not byok_provider_request:
-        try:
-            # 修改原因：OAuth 解析后 api_key 已是 access_token，不能用于 provider.api 索引匹配。
-            # 修改方式：索引匹配始终使用 original_api_key，也就是配置中的 key_id。
-            # 目的：避免 token 明文进入统计索引逻辑，并保持自动冷却定位正确。
-            circular_list = provider_api_circular_list.get(provider['provider'])
-            if circular_list:
-                api_keys_list = circular_list.items
-                if original_api_key in api_keys_list:
-                    current_info["provider_key_index"] = api_keys_list.index(original_api_key)
-        except (ValueError, TypeError, AttributeError):
-            pass
 
     proxy = safe_get(app.state.config, "preferences", "proxy", default=None)
     proxy = safe_get(provider, "preferences", "proxy", default=proxy)

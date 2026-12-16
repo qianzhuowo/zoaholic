@@ -1,92 +1,24 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import { useAuthStore } from '../../../store/authStore';
 import { apiFetch } from '../../../lib/api';
 import type { TimeoutDefaults } from '../../../lib/timeoutSettings';
-import { toastSuccess, toastError, toastWarning, fmtErr } from '../../../components/Toast';
-import {
-  Plus, Edit, Trash2, ArrowRight, RefreshCw,
-  Server, X, CheckCircle2, Settings2, Copy, ToggleRight, ToggleLeft,
-  Folder, Puzzle, Power, Files, Play,
-  Check, BarChart3, Wallet, Link2, GripVertical,
-  ClipboardPaste, LogIn, Download, LayoutList, LayoutGrid
-} from 'lucide-react';
-import { ProviderLogo } from '../../../components/ProviderLogos';
-import {
-  buildProviderListItems,
-  buildVirtualProviderEntries,
-  buildVirtualProviderPanelItems,
-  buildVirtualRouteTestProvider,
-  buildVirtualRoutingProviderItems,
-  getProviderWeight,
-  summarizeVirtualChain,
-} from '../../../lib/virtualModels';
-import {
-  formatKeyRuleKeywordsInput,
-  formatKeyRuleStatusInput,
-  getKeyRuleRetryMode,
-  parseKeyRuleKeywordsInput,
-  parseKeyRuleStatusInput,
-  setKeyRuleRetryMode,
-  type KeyRuleRetryMode,
-} from '../../../lib/keyRules';
+import { toastError, fmtErr } from '../../../components/Toast';
+import { buildProviderListItems } from '../../../lib/virtualModels';
 import type {
-  ApiKeyObj,
-  BalanceResult,
-  ChannelOption,
-  HeaderEntry,
-  ModelMapping,
-  PluginOption,
-  ProviderFormData,
-  ProviderModelOption,
-  ProviderSortMode,
-  Segment,
-  SubChannelFormData,
-  UiSlotValue,
-  VirtualDragPayload,
-  VirtualModelChainNode,
-  VirtualModelConfig,
+  BalanceResult, ChannelOption, PluginOption, ProviderFormData, Segment, ProviderSortMode, UiSlotValue, VirtualModelConfig,
 } from '../types';
-import {
-  BALANCE_FILL_COLORS,
-  SCHEDULE_ALGORITHMS,
-  TAG_CLASSES,
-  buildProviderApiPath,
-  buildRowQuota,
-  buildRowQuotaSlotData,
-  getBalanceColor,
-  getBalanceLabel,
-  getBalancePercent,
-  getOAuthQuota,
-  getQuotaFromSource,
-  getQuotaPairFromGauges,
-  hasUiSlot,
-  normalizeOAuthAccountStateMap,
-  readBooleanPreference,
-  serializeChannelPreferences,
-  sortProvidersByWeight,
-} from '../utils';
-import { QuotaBorderOverlay } from '../components/QuotaComponents';
-import {
-  CoolingKeyRow,
-  DeferredInput,
-  KeyLabelOverlay,
-  RackCard,
-  RackGrid,
-  UiSlot,
-} from '../components/KeyComponents';
+import { buildProviderApiPath, getQuotaFromSource, parseProviderKey, readProviderKeys, sortProvidersByWeight, summarizeKeys } from '../utils';
 
 // 修改原因：ChannelsPage 需要先精简为页面骨架，但原页面状态和处理函数数量很多。
 // 修改方式：本 hook 现在只保留核心数据、运行时 Key 状态、余额状态和真实渠道列表筛选。
 // 目的：编辑器与虚拟模型逻辑迁入各自 hook 后，核心 hook 仍提供页面组合所需的稳定基础数据。
-// 修改原因：排序偏好需要跨会话保留，避免每次进入页面都重置。
-// 修改方式：把 localStorage 的键名抽为常量，供初始化读取和写回复用。
-// 目的：集中管理存储键，避免字符串写错导致读写不一致。
-export const CHANNEL_SORT_MODE_STORAGE_KEY = 'zoaholic.channels.sortMode';
-
 export interface RuntimeKeyStatusMap {
   [provider: string]: { auto_disabled: { key: string; remaining_seconds: number; duration: number; reason: string }[]; cooling: any[] };
 }
+
+type ProviderHealth = '' | 'ok' | 'issue';
+const CHANNEL_SORT_MODE_STORAGE_KEY = 'zoaholic.channels.sortMode';
 
 export interface LocalCountdownMap {
   [provider: string]: Record<string, { remaining: number; duration: number }>;
@@ -137,6 +69,12 @@ export interface UseChannelsCoreResult {
   setFilterGroup: Dispatch<SetStateAction<string>>;
   filterStatus: '' | 'enabled' | 'disabled';
   setFilterStatus: Dispatch<SetStateAction<'' | 'enabled' | 'disabled'>>;
+  filterHealth: ProviderHealth;
+  setFilterHealth: Dispatch<SetStateAction<ProviderHealth>>;
+  providerOrder: ProviderSortMode;
+  setProviderOrder: Dispatch<SetStateAction<ProviderSortMode>>;
+  keySummaries: (ReturnType<typeof summarizeKeys> & { byok: boolean })[];
+  statusCounts: Record<'' | 'enabled' | 'disabled', number>;
   token: string | null;
   applyApiConfigData: (data: any, options?: { syncVirtualModels?: boolean }) => void;
   refreshProviders: (options?: { syncVirtualModels?: boolean }) => Promise<void>;
@@ -159,8 +97,6 @@ export interface UseChannelsCoreResult {
   setExpandedInactiveGroups: Dispatch<SetStateAction<Set<number>>>;
   toggleInactiveGroup: (groupKey: number) => void;
   segments: Segment[];
-  sortMode: ProviderSortMode;
-  setSortMode: (value: ProviderSortMode) => void;
 }
 
 export function useChannelsCore(): UseChannelsCoreResult {
@@ -195,28 +131,18 @@ export function useChannelsCore(): UseChannelsCoreResult {
   const [filterEngine, setFilterEngine] = useState<string>(''); // '' = 全部
   const [filterGroup, setFilterGroup] = useState<string>('');   // '' = 全部
   const [filterStatus, setFilterStatus] = useState<'' | 'enabled' | 'disabled'>('');
-  // 修改原因：渠道列表需要支持权重/启用优先/名称多种展示排序，并且用户选择应在刷新后保留。
-  // 修改方式：新增 sortMode 状态，初始值从 localStorage 读取（非法值回退权重降序），变化时写回。
-  // 目的：记住用户的排序偏好，避免每次进入页面都重置为默认权重降序。
-  const [sortMode, setSortMode] = useState<ProviderSortMode>(() => {
-    if (typeof window === 'undefined') return 'weight';
+  const [filterHealth, setFilterHealth] = useState<ProviderHealth>('');
+  const [providerOrder, setProviderOrder] = useState<ProviderSortMode>(() => {
     try {
-      const saved = window.localStorage.getItem(CHANNEL_SORT_MODE_STORAGE_KEY);
-      if (saved === 'weight' || saved === 'enabled' || saved === 'name') return saved;
-    } catch {
-      // localStorage 不可用（隐私模式等）时静默回退默认值。
-    }
+      const saved = localStorage.getItem(CHANNEL_SORT_MODE_STORAGE_KEY);
+      if (saved === 'enabled' || saved === 'name') return saved;
+    } catch { /* Storage may be unavailable. */ }
     return 'weight';
   });
-
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage.setItem(CHANNEL_SORT_MODE_STORAGE_KEY, sortMode);
-    } catch {
-      // 写入失败不影响功能，仅丢失偏好持久化。
-    }
-  }, [sortMode]);
+    try { localStorage.setItem(CHANNEL_SORT_MODE_STORAGE_KEY, providerOrder); }
+    catch { /* Sorting still works without persistence. */ }
+  }, [providerOrder]);
 
   const { token } = useAuthStore();
 
@@ -283,25 +209,9 @@ export function useChannelsCore(): UseChannelsCoreResult {
   const fetchInitialData = async () => {
     try {
       const headers = { Authorization: `Bearer ${token}` };
-      // 同时获取运行时 Key 状态
-      apiFetch('/v1/channels/key_status', { headers }).then(r => r.ok ? r.json() : {}).then(d => {
-        const data = d || {};
-        setRuntimeKeyStatus(data);
-        // 初始化本地倒计时
-        const countdowns: Record<string, Record<string, { remaining: number; duration: number }>> = {};
-        for (const [prov, info] of Object.entries(data) as any) {
-          countdowns[prov] = {};
-          for (const item of (info.auto_disabled || [])) {
-            countdowns[prov][item.key] = {
-              remaining: item.remaining_seconds,
-              duration: item.duration || 0,
-            };
-          }
-        }
-        setLocalCountdowns(countdowns);
-      }).catch(() => {});
+      void refreshKeyStatus();
 
-      const [_providersRefreshed, typesRes, pluginsRes, activityRes] = await Promise.all([
+      const [, typesRes, pluginsRes, activityRes] = await Promise.all([
         refreshProviders({ syncVirtualModels: true }),
         apiFetch('/v1/channels', { headers }),
         apiFetch('/v1/plugins/interceptors', { headers }),
@@ -351,10 +261,10 @@ export function useChannelsCore(): UseChannelsCoreResult {
       const countdowns: Record<string, Record<string, { remaining: number; duration: number }>> = {};
       for (const [prov, info] of Object.entries(data || {}) as any) {
         countdowns[prov] = {};
-        for (const item of (info.auto_disabled || [])) {
+        for (const item of [...(info.cooling || []), ...(info.auto_disabled || [])]) {
           countdowns[prov][item.key] = {
             remaining: item.remaining_seconds,
-            duration: item.duration || 0,
+            duration: item.duration || item.remaining_seconds,
           };
         }
       }
@@ -428,8 +338,7 @@ export function useChannelsCore(): UseChannelsCoreResult {
     // 修改方式：仅普通渠道继续强制要求 base_url 和 balance 配置，OAuth 渠道直接进入 active key 查询。
     // 目的：让 Codex 等 OAuth 渠道的余额按钮可以点击并刷新 quota。
     if (!formData || (!isOAuthEngine && !formData.base_url)) return;
-    const balanceCfg = formData.preferences?.balance;
-    // balanceCfg 为空时后端会尝试根据 base_url 自动匹配模板，不再前端拦截
+    // 未单独配置余额查询时，后端会根据 base_url 自动匹配模板。
 
     const activeKeys = formData.api_keys.filter(k => k.key.trim() && !k.disabled);
     if (activeKeys.length === 0) { if (!silent) toastError('没有可用的 Key'); return; }
@@ -479,7 +388,8 @@ export function useChannelsCore(): UseChannelsCoreResult {
             setOauthAccounts((prev: Record<string, any>) => {
               const current = prev[keyObj.key];
               if (!hasQuota && !current) return prev;
-              const { _quota_loading: _unusedLoading, ...accountWithoutLoading } = current || {};
+              const accountWithoutLoading = { ...current };
+              delete accountWithoutLoading._quota_loading;
               return {
                 ...prev,
                 [keyObj.key]: {
@@ -538,7 +448,7 @@ export function useChannelsCore(): UseChannelsCoreResult {
     });
     // 子渠道模型也纳入搜索
     (p.sub_channels || []).forEach((sub: any) => {
-      const subModels = Array.isArray(sub.model) ? sub.model : [];
+      const subModels = Array.isArray(sub.model) ? sub.model : Array.isArray(sub.models) ? sub.models : [];
       subModels.forEach((m: any) => {
         if (typeof m === 'string') {
           names.push(m);
@@ -556,30 +466,20 @@ export function useChannelsCore(): UseChannelsCoreResult {
   const providerListItems = useMemo(() => {
     // 修改原因：虚拟模型已由手风琴单独收纳，主列表只应该参与真实渠道排序和真实渠道操作。
     // 修改方式：调用 helper 只生成真实渠道条目，并保留原始 providers 下标。
-    //           再按当前 sortMode 对列表条目做展示排序（不改动 providers 原数组和其下标）。
-    // 目的：避免虚拟模型进入不活跃分段、真实渠道编辑和删除逻辑；同时支持权重/启用优先/名称多种排序。
+    // 目的：避免虚拟模型进入不活跃分段、真实渠道编辑和删除逻辑。
     const items = buildProviderListItems(providers);
-    if (sortMode === 'weight') {
-      // buildProviderListItems 已按权重降序，保持默认行为。
-      return items;
-    }
-    const sorted = [...items];
-    if (sortMode === 'enabled') {
-      // 启用优先：enabled 的排前面，同为启用/禁用时再按权重降序。
-      sorted.sort((a, b) => {
-        const aEnabled = a.p?.enabled !== false ? 1 : 0;
-        const bEnabled = b.p?.enabled !== false ? 1 : 0;
-        if (aEnabled !== bEnabled) return bEnabled - aEnabled;
-        return getProviderWeight(b.p) - getProviderWeight(a.p);
-      });
-    } else if (sortMode === 'name') {
-      // 名称升序（不区分大小写）。
-      sorted.sort((a, b) =>
-        String(a.p?.provider || '').localeCompare(String(b.p?.provider || ''), undefined, { sensitivity: 'base' })
-      );
-    }
-    return sorted;
-  }, [providers, sortMode]);
+    // Stable partition preserves descending weight within each group.
+    if (providerOrder === 'enabled') items.sort((a, b) => Number(a.p.enabled === false) - Number(b.p.enabled === false));
+    if (providerOrder === 'name') items.sort((a, b) => a.p.provider.localeCompare(b.p.provider, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+    return items;
+  }, [providers, providerOrder]);
+
+  const keySummaries = useMemo(() => providers.map(p => {
+    // BYOK 的星号是占位符，不计入本地可用密钥总数。
+    const byok = Array.isArray(p.api) && p.api.includes('*');
+    const keys = byok ? [] : readProviderKeys(p).map(parseProviderKey);
+    return { ...summarizeKeys(keys, runtimeKeyStatus[p.provider]), byok };
+  }), [providers, runtimeKeyStatus]);
 
   // ── 可用引擎列表和分组列表（从当前真实渠道数据中提取）──
   const availableEngines = useMemo(() => {
@@ -604,23 +504,20 @@ export function useChannelsCore(): UseChannelsCoreResult {
   const getProviderAnalyticsName = (p: any): string => {
     const names = [p.provider];
     const subs = p.sub_channels || [];
-    subs.forEach((sub: any, i: number) => {
+    subs.forEach((sub: any) => {
       const subEngine = sub.engine || '';
       if (subEngine) names.push(`${p.provider}:${subEngine}`);
     });
     return names.join(',');
   };
 
-  // ── 筛选后的真实渠道列表（真实行保留原始 index 用于操作） ──
-  const filteredProviders = useMemo(() => {
-    // 修改原因：虚拟模型从主列表移出后，真实渠道筛选不再需要理解 _isVirtual 分支。
-    // 修改方式：只按真实渠道的启用状态、引擎、分组、备注和模型名筛选 providerListItems。
-    // 目的：真实渠道 segments 保持简单，避免虚拟模型误传给真实渠道操作函数。
+  // 先按搜索和筛选条件计数，再应用状态页签。排序和过滤不改变操作所用的原始下标。
+  const { filteredProviders, statusCounts } = useMemo(() => {
     const kw = filterKeyword.trim().toLowerCase();
-    return providerListItems.filter(({ p }) => {
-      const enabled = p.enabled !== false;
-      if (filterStatus === 'enabled' && !enabled) return false;
-      if (filterStatus === 'disabled' && enabled) return false;
+    const counts = { '': 0, enabled: 0, disabled: 0 };
+    const matches = providerListItems.filter(({ p, idx }) => {
+      const keys = keySummaries[idx];
+      if (filterHealth && (keys.available === keys.total ? 'ok' : 'issue') !== filterHealth) return false;
 
       const engineName = p.engine || 'openai';
       if (filterEngine && engineName !== filterEngine) return false;
@@ -631,15 +528,17 @@ export function useChannelsCore(): UseChannelsCoreResult {
       }
 
       if (kw) {
-        const nameMatch = (p.provider || '').toLowerCase().includes(kw);
-        const remarkMatch = (p.remark || '').toLowerCase().includes(kw);
-        const modelNames = getProviderModelNames(p);
-        const modelMatch = modelNames.some(n => n.toLowerCase().includes(kw));
-        if (!nameMatch && !remarkMatch && !modelMatch) return false;
+        const nameMatch = [p.provider, p.remark, engineName].some(name => name?.toLowerCase().includes(kw));
+        const subMatch = p.sub_channels?.some((sub: any) => [sub.engine, sub.remark].some(name => name?.toLowerCase().includes(kw)));
+        if (!nameMatch && !subMatch && !getProviderModelNames(p).some(n => n.toLowerCase().includes(kw))) return false;
       }
-      return true;
+      const status = p.enabled === false ? 'disabled' : 'enabled';
+      counts['']++;
+      counts[status]++;
+      return !filterStatus || filterStatus === status;
     });
-  }, [providerListItems, filterKeyword, filterEngine, filterGroup, filterStatus]);
+    return { filteredProviders: matches, statusCounts: counts };
+  }, [providerListItems, filterKeyword, filterEngine, filterGroup, filterStatus, filterHealth, keySummaries]);
 
   // 关键词是否命中了某个 provider 的模型（用于高亮提示）
   const getMatchedModels = (p: any): string[] => {
@@ -648,7 +547,7 @@ export function useChannelsCore(): UseChannelsCoreResult {
     return getProviderModelNames(p).filter(n => n.toLowerCase().includes(kw));
   };
 
-  const hasActiveFilters = filterKeyword || filterEngine || filterGroup || filterStatus;
+  const hasActiveFilters = filterKeyword || filterEngine || filterGroup || filterStatus || filterHealth;
   // 修改原因：虚拟模型现在不在 providerListItems 中，但空状态和筛选统计仍要把手风琴条目算进去。
   // 修改方式：分别统计真实渠道条目和虚拟模型 entries，再在页面判断中使用合计值。
   // 目的：当页面只有虚拟模型或筛选只命中虚拟模型时，列表不会错误显示为空。
@@ -656,17 +555,13 @@ export function useChannelsCore(): UseChannelsCoreResult {
   const visibleListItemCount = filteredProviders.length;
 
   // 按活跃度标记：30天内有请求的为活跃
-  const INACTIVE_DAYS = 30;
-  const isProviderInactive = (provider: any): boolean => {
-    const hasActivityData = Object.keys(providerActivity).length > 0;
-    if (!hasActivityData) return false;
+  const isProviderInactive = useCallback((provider: any): boolean => {
     const lastSeen = providerActivity[provider.provider];
-    if (!lastSeen) return false;
-    return (Date.now() / 1000 - Number(lastSeen)) > INACTIVE_DAYS * 86400;
-  };
+    return !!lastSeen && Date.now() / 1000 - Number(lastSeen) > 30 * 86400;
+  }, [providerActivity]);
 
-  // 折叠状态
-  const [expandedInactiveGroups, setExpandedInactiveGroups] = useState<Set<number>>(new Set());
+  // 搜索时默认展开匹配的不活跃渠道，此时集合记录用户手动收起的分组。
+  const [inactiveOverrides, setExpandedInactiveGroups] = useState<Set<number>>(new Set());
   const toggleInactiveGroup = (groupKey: number) => {
     setExpandedInactiveGroups(prev => {
       const next = new Set(prev);
@@ -697,8 +592,13 @@ export function useChannelsCore(): UseChannelsCoreResult {
     });
     flush();
     return segs;
-  }, [filteredProviders, providerActivity]);
+  }, [filteredProviders, isProviderInactive]);
 
+  const expandedInactiveGroups = useMemo(() => {
+    if (!filterKeyword.trim()) return inactiveOverrides;
+    return new Set(segments.flatMap(segment => segment.type === 'inactive' && !inactiveOverrides.has(segment.startIndex)
+      ? [segment.startIndex] : []));
+  }, [segments, filterKeyword, inactiveOverrides]);
 
   return {
     providers, setProviders,
@@ -720,6 +620,9 @@ export function useChannelsCore(): UseChannelsCoreResult {
     filterEngine, setFilterEngine,
     filterGroup, setFilterGroup,
     filterStatus, setFilterStatus,
+    filterHealth, setFilterHealth,
+    providerOrder, setProviderOrder,
+    statusCounts, keySummaries,
     token,
     applyApiConfigData,
     refreshProviders,
@@ -741,6 +644,5 @@ export function useChannelsCore(): UseChannelsCoreResult {
     expandedInactiveGroups, setExpandedInactiveGroups,
     toggleInactiveGroup,
     segments,
-    sortMode, setSortMode,
   };
 }

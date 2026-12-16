@@ -18,7 +18,8 @@ from core.stream_errors import (
     StreamInspector, UpstreamStreamError, record_stream_failure, stream_error_from_exception,
 )
 from core.stats import enqueue_stats
-from core.utils import truncate_for_logging
+from core.usage import responses_final_usage
+from core.utils import scrub_sensitive_error_text, truncate_for_logging
 from utils import safe_get
 
 
@@ -62,6 +63,7 @@ class LoggingStreamingResponse(Response):
         current_info = self.current_info
         logging_iterator = self._logging_iterator()
         response_chunks = []
+        streamed_bytes = 0
         remaining = 100 * 1024
         should_save = current_info.get("raw_data_expires_at") is not None
         try:
@@ -75,6 +77,7 @@ class LoggingStreamingResponse(Response):
                 await send({
                     "type": "http.response.body", "body": chunk, "more_body": True,
                 })
+                streamed_bytes += len(chunk) if isinstance(chunk, (bytes, bytearray)) else len(str(chunk).encode("utf-8", errors="ignore"))
                 # 正常帧和错误帧走同一记录入口，只保存 send 成功返回的字节。
                 if should_save and remaining:
                     prefix = chunk[:remaining]
@@ -103,6 +106,21 @@ class LoggingStreamingResponse(Response):
                         current_info["response_body"] = truncate_for_logging(b"".join(response_chunks))
                     if "start_time" in current_info:
                         current_info["process_time"] = time() - current_info["start_time"]
+                    if current_info.get("_stream_committed") and not (current_info.get("total_tokens") or 0):
+                        est_prompt = int(current_info.get("_estimated_prompt_tokens") or 0)
+                        if not (current_info.get("prompt_tokens") or 0) and est_prompt > 0 and (
+                            current_info.get("_stream_has_output") or current_info.get("status_code") == 499
+                        ):
+                            current_info["prompt_tokens"] = est_prompt
+                        if not (current_info.get("completion_tokens") or 0) and current_info.get("_stream_has_output") and streamed_bytes > 0:
+                            current_info["completion_tokens"] = max(1, streamed_bytes // 32)
+                        pt = int(current_info.get("prompt_tokens") or 0)
+                        ct = int(current_info.get("completion_tokens") or 0)
+                        if pt > 0 or ct > 0:
+                            current_info["total_tokens"] = pt + ct
+                    # 已开始响应的流不会再进入 handler 的异常分支。补齐重试后的最后一次失败。
+                    if current_info.get("retry_path") and current_info.get("success") is False:
+                        self._record_failed_retry()
                     # 渠道统计必须等待真实流结束，不能在创建 Response 时提前记成功。
                     channel_stats = current_info.pop("_channel_stats_call", None)
                     if channel_stats:
@@ -116,6 +134,25 @@ class LoggingStreamingResponse(Response):
                 finally:
                     self.current_info = None
                     self.body_iterator = None
+
+    def _record_failed_retry(self):
+        info = self.current_info
+        try:
+            path = json.loads(info["retry_path"])
+        except (ValueError, TypeError):
+            return
+        if not isinstance(path, list) or not path:
+            return
+        error = info.get("_stream_error") or {}
+        message = error.get("message") or ("客户端断开连接" if info.get("status_code") == 499 else "流式响应中断")
+        path.append({
+            "provider": info.get("provider_id") or info.get("provider"),
+            "provider_key_index": info.get("provider_key_index"),
+            "status_code": error.get("status_code") or info.get("status_code"),
+            "error": scrub_sensitive_error_text(message, [info.get("_used_api_key"), info.get("_byok_real_key")])[:2000],
+        })
+        info["retry_path"] = json.dumps(path, ensure_ascii=False)
+        info["retry_count"] = len(path)
 
     async def _render_stream_error(self, error):
         """协议字段由入口方言生成；核心只提供统一错误对象。"""
@@ -138,13 +175,22 @@ class LoggingStreamingResponse(Response):
     async def _iterate_with_errors(self):
         """先处理实际 Key，再交付原生错误帧或按方言生成的异常帧。"""
         inspector = StreamInspector()
+        ended_with_newline = True
         try:
             async for chunk in self.body_iterator:
+                had_error = bool(inspector.error)
                 inspector.feed(chunk)
                 if inspector.has_output:
                     self.current_info["_stream_has_output"] = True
                 if inspector.error:
                     await record_stream_failure(self.current_info, inspector.error)
+                    if not had_error and self.media_type == "text/event-stream" and not ended_with_newline and chunk:
+                        chunk = ("\n\n" + chunk) if isinstance(chunk, str) else (b"\n\n" + bytes(chunk))
+                if chunk:
+                    if isinstance(chunk, (bytes, bytearray)):
+                        ended_with_newline = bytes(chunk).endswith(b"\n")
+                    elif isinstance(chunk, str):
+                        ended_with_newline = chunk.endswith("\n")
                 yield chunk
             inspector.finish()
             if inspector.error:
@@ -161,17 +207,26 @@ class LoggingStreamingResponse(Response):
             error = self.current_info.get("_stream_error") or stream_error_from_exception(exc)
             await record_stream_failure(self.current_info, error)
             logger.error("Error in streaming response: %s: %s", type(exc).__name__, error["message"])
-            yield await self._render_stream_error(error)
+            rendered = await self._render_stream_error(error)
+            if self.media_type == "text/event-stream" and not ended_with_newline and rendered:
+                rendered = ("\n\n" + rendered) if isinstance(rendered, str) else (b"\n\n" + rendered)
+            yield rendered
         finally:
             await close_async_iterator(self.body_iterator)
 
     def _try_extract_usage(self, resp: dict) -> None:
         """从已解析的 JSON 对象中提取 usage 并合并到 current_info。
 
-        合并策略：仅更新非零值，避免后到的事件覆盖先到的非零值。
+        Responses 最终用量为完整快照，其他协议按非零字段合并。
         例如 Claude 流式响应将 input_tokens 和 output_tokens 分散在不同事件中。
         """
         from core.dialects.registry import get_dialect
+
+        # 原生终止帧中的零值也要覆盖中间帧，且 input_tokens 已经包含命中量。
+        final_usage = responses_final_usage(resp)
+        if final_usage is not None:
+            self.current_info.update(final_usage)
+            return
 
         d_id = self.dialect_id or self.current_info.get("dialect_id") or "openai"
         dialect = get_dialect(d_id)

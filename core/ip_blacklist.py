@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from ipaddress import ip_address, ip_network, _BaseAddress, _BaseNetwork
-from typing import Iterable, Any
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
+import os
+from typing import Any, Iterable, Union
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from core.env import env_bool
 
+
+IPAddress = Union[IPv4Address, IPv6Address]
+IPNetwork = Union[IPv4Network, IPv6Network]
 IP_BLOCKED_MESSAGE = "Your IP has been blocked. Please contact the administrator."
 IP_BLOCKED_TYPE = "ip_blocked"
+_DEFAULT_TRUSTED_PROXIES = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fc00::/7",
+)
+_TRUSTED_PROXY_CACHE: tuple[str, bool, ParsedIPBlacklist] | None = None
 
 
 @dataclass(frozen=True)
 class ParsedIPBlacklist:
     """预解析后的 IP 黑名单，精确 IP 用 set，CIDR 网段用 list。"""
 
-    exact: frozenset[_BaseAddress]
-    networks: tuple[_BaseNetwork, ...]
+    exact: frozenset[IPAddress]
+    networks: tuple[IPNetwork, ...]
 
 
 def _coerce_blacklist_items(raw_entries: Any) -> list[str]:
@@ -151,6 +165,71 @@ def get_client_ip_from_request_info(default: str | None = None) -> str | None:
         return str(client_ip).strip() if client_ip else default
     except Exception:
         return default
+
+
+def _parse_ip(value: str | None) -> str | None:
+    """只接受单个 IP 地址，拒绝端口、网段和 IPv6 区域标识。"""
+    if not isinstance(value, str) or not value or "%" in value:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    try:
+        return str(ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(peer_host: str | None) -> bool:
+    """检查直连上游节点是否位于代理转发白名单网段内。"""
+    global _TRUSTED_PROXY_CACHE
+    if peer_host is None:
+        return False
+    raw_env = (os.getenv("TRUSTED_PROXIES") or "").strip()
+    if _TRUSTED_PROXY_CACHE is None or _TRUSTED_PROXY_CACHE[0] != raw_env:
+        if raw_env == "*":
+            _TRUSTED_PROXY_CACHE = (raw_env, True, ParsedIPBlacklist(frozenset(), ()))
+        elif raw_env.lower() in ("none", "false", "0"):
+            _TRUSTED_PROXY_CACHE = (raw_env, False, ParsedIPBlacklist(frozenset(), ()))
+        elif raw_env:
+            _TRUSTED_PROXY_CACHE = (raw_env, False, parse_ip_blacklist(raw_env))
+        else:
+            _TRUSTED_PROXY_CACHE = (raw_env, False, parse_ip_blacklist(_DEFAULT_TRUSTED_PROXIES))
+    _, trust_all, parsed_proxies = _TRUSTED_PROXY_CACHE
+    if trust_all:
+        return True
+    return is_ip_blacklisted(parsed_proxies, peer_host)
+
+
+def extract_client_ip(headers: Any, fallback_host: str | None = None) -> str:
+    """只解析可信代理提供的转发头，从右向左取首个非可信地址。"""
+    peer = _parse_ip(fallback_host)
+    if headers is None or not _is_trusted_proxy(peer):
+        return peer or "unknown"
+
+    # 同名 XFF 可拆成多行，按接收顺序拼接。单值 IP 头重复时按非法值处理。
+    def forwarded(name: str) -> str:
+        if hasattr(headers, "getlist"):
+            return ",".join(headers.getlist(name))
+        return headers.get(name) or ""
+
+    if env_bool("TRUST_CF_HEADERS", False):
+        cf_ip = _parse_ip(forwarded("cf-connecting-ip"))
+        if cf_ip:
+            return cf_ip
+    forwarded_for = forwarded("x-forwarded-for")
+    if forwarded_for:
+        # 全部为可信代理时取最左端地址，链无效时仍回退到直连地址。
+        leftmost = peer
+        for hop in reversed(forwarded_for.split(",")):
+            addr = _parse_ip(hop)
+            if addr is None:
+                break
+            if not _is_trusted_proxy(addr):
+                return addr
+            leftmost = addr
+        else:
+            return leftmost
+    return _parse_ip(forwarded("x-real-ip")) or peer
 
 
 def is_global_ip_blocked(app: Any, client_ip: str | None) -> bool:
