@@ -151,3 +151,18 @@ config_backups/
 oauth_recovery/
 runtime_disabled_keys.json
 runtime_quota_snapshot.json
+
+# Local frontend tooling and browser test state
+frontend/.turbo/
+frontend/.playwright/
+frontend/.vitest/
+frontend/.gw-check-*
+frontend/.vite-temp/
+frontend/playwright/.auth/
+frontend/test-artifacts/
+frontend/e2e-results/
+frontend/test/*.local.*
+frontend/test/*.scratch.*
+frontend/playwright-report/
+frontend/blob-report/
+frontend/coverage/

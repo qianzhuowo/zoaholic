@@ -228,3 +228,8 @@ id_ecdsa*
 *.sqlite-journal
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Local frontend tooling and browser test state
+/frontend/.turbo/
+/frontend/.playwright/
+/frontend/.vitest/
