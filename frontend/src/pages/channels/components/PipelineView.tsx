@@ -345,13 +345,14 @@ function StagePlugins({ formData, onProviderConfigChange, onConfigValidityChange
         );
         return open ? (
           <PlaneUnion className="cp-plugin-open" header={row} key={index}>
-            <PluginParamsForm options={opts || ''} schema={Array.isArray(schema) ? schema : []}
+            {!config?.form && <PluginParamsForm options={opts || ''} schema={Array.isArray(schema) ? schema : []}
               paramsHint={info?.metadata?.params_hint} size="compact" onChange={value => {
                 const next = [...enabled];
                 next[index] = buildEnabledPluginValue(name, value);
                 onPluginsChange(next);
-              }} />
+              }} />}
             {config?.key && <InlineProviderConfig key={config.key} meta={config} value={formData.preferences[config.key]}
+              options={opts || ''} clearOptions={() => onPluginsChange(enabled.map((item, i) => i === index ? name : item))}
               onChange={onProviderConfigChange} onValidityChange={onConfigValidityChange} />}
             {config?.key && <button type="button" className="cp-pipe-link" onClick={onOpenPluginSheet}>
               {config.title || '渠道配置（JSON）'} →

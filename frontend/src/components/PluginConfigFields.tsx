@@ -1,3 +1,4 @@
+import { GroupedPluginForm, parseProviderConfig, type ConfigForm } from './GroupedPluginForm';
 import { useEffect, useState } from 'react';
 import { formatConfig } from '../lib/pluginEntries';
 import type { ParamSchema } from './PluginParamsForm';
@@ -8,6 +9,7 @@ export interface PluginProviderConfigMetadata {
   title?: string;
   description?: string;
   example?: unknown;
+  form?: ConfigForm;
 }
 
 export interface PluginConfigMetadata {
@@ -16,7 +18,8 @@ export interface PluginConfigMetadata {
   provider_config?: PluginProviderConfigMetadata;
 }
 
-export function PluginProviderConfigFields({ meta, raw, disabled, invalid, opened, onChange }: {
+export function PluginProviderConfigFields({ meta, raw, disabled, invalid, opened, onChange, options = '' }: {
+  options?: string;
   meta: PluginProviderConfigMetadata;
   raw: string;
   disabled: boolean;
@@ -24,6 +27,7 @@ export function PluginProviderConfigFields({ meta, raw, disabled, invalid, opene
   opened: boolean;
   onChange: (text: string) => void;
 }) {
+  if (meta.form) return <GroupedPluginForm form={meta.form} raw={raw} disabled={disabled} options={options} onChange={onChange} />;
   return (
     <details className="ips-config" open={opened}>
       <summary>{meta.title || (meta.type === 'text' ? '渠道配置' : '渠道配置（JSON）')}</summary>
@@ -44,7 +48,9 @@ export function PluginProviderConfigFields({ meta, raw, disabled, invalid, opene
   );
 }
 
-export function InlineProviderConfig({ meta, value, onChange, onValidityChange }: {
+export function InlineProviderConfig({ meta, value, onChange, onValidityChange, options, clearOptions }: {
+  options?: string;
+  clearOptions?: () => void;
   meta: PluginProviderConfigMetadata;
   value: unknown;
   onChange: (key: string, value: unknown) => void;
@@ -62,13 +68,14 @@ export function InlineProviderConfig({ meta, value, onChange, onValidityChange }
     if (raw.trim()) {
       if (meta.type === 'text') next = raw;
       else {
-        try { next = JSON.parse(raw); }
+        try { next = parseProviderConfig(raw, meta.form); }
         catch { setDraft({ value, raw, invalid: true }); return; }
       }
     }
     setDraft({ value: next, raw, invalid: false });
+    if (meta.form && options) clearOptions?.();
     onChange(meta.key, next);
   };
   return <PluginProviderConfigFields meta={meta} raw={draft.raw} disabled={false} invalid={draft.invalid}
-    opened onChange={update} />;
+    opened options={draft.invalid ? '' : options} onChange={update} />;
 }

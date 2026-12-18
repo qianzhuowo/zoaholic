@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, ChevronUp, Puzzle, Settings2, X } from 'luci
 import { apiFetch } from '../lib/api';
 import { formatConfig, buildEnabledPluginValue, parseEnabledPluginValue, type EnabledPluginValue } from '../lib/pluginEntries';
 import { PlaneUnion } from '../pages/channels/components/PlaneUnion';
+import { parseProviderConfig } from './GroupedPluginForm';
 import { PluginParamsForm } from './PluginParamsForm';
 import { PluginProviderConfigFields, type PluginConfigMetadata, type PluginProviderConfigMetadata as ProviderConfig } from './PluginConfigFields';
 import { PlaneSelect } from './PlaneSelect';
@@ -62,7 +63,7 @@ function configChanges(drafts: Map<string, ProviderDraft>) {
     if (!t) preferences_delete.push(meta.key);
     else if (meta.type === 'text') preferences_patch[meta.key] = text;
     else {
-      try { preferences_patch[meta.key] = JSON.parse(t); }
+      try { preferences_patch[meta.key] = parseProviderConfig(t, meta.form); }
       catch { errors.add(meta.key); }
     }
   }
@@ -183,13 +184,13 @@ function PluginShelf({
     next[index] = buildEnabledPluginValue(name, options);
     updateEntries(next);
   };
-  const updateProviderConfigText = (meta: ProviderConfig, text: string) => {
+  const updateProviderConfigText = (meta: ProviderConfig, text: string, next = entries) => {
     const drafts = new Map(providerConfigText);
     drafts.set(meta.key, { meta, text });
     setProviderConfigText(drafts);
-    if (!live) return;
+    if (!live) { if (next !== entries) setPending(next); return; }
     const update = configChanges(new Map([[meta.key, { meta, text }]]));
-    if (!update.errors.size) submit(entries, update);
+    if (!update.errors.size) submit(next, update);
   };
   const finish = () => {
     if (!valid) {
@@ -246,14 +247,18 @@ function PluginShelf({
           <PlaneUnion className="ips-open" header={line}>
             <div className="ips-info">{name} {plugin.version && `v${plugin.version}`}{stages && ` · ${stages}`}</div>
             {plugin.description && <p className="ips-info">{plugin.description}</p>}
-            <div className="ips-params" role="group" aria-label="插件参数">
+            {!meta?.form && <div className="ips-params" role="group" aria-label="插件参数">
               <PluginParamsForm options={options} schema={schema} size="compact" disabled={!entry}
                 paramsHint={plugin.metadata?.params_hint}
                 onChange={value => { if (entry) updateOptions(name, entry.index, value); }} />
-            </div>
+            </div>}
             {meta?.key && (
               <PluginProviderConfigFields meta={meta} raw={raw} disabled={!entry} invalid={invalid}
-                opened={!!raw || providerConfigText.has(meta.key)} onChange={text => updateProviderConfigText(meta, text)} />
+                opened={!!raw || providerConfigText.has(meta.key)} options={invalid ? '' : options}
+                onChange={text => {
+                  const next = meta.form && options && entry ? entries.map((item, i) => i === entry.index ? name : item) : entries;
+                  updateProviderConfigText(meta, text, next);
+                }} />
             )}
           </PlaneUnion>
         )}
