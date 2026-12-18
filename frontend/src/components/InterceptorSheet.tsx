@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, ChevronUp, Puzzle, Settings2, X } from 'luci
 import { apiFetch } from '../lib/api';
 import { formatConfig, buildEnabledPluginValue, parseEnabledPluginValue, type EnabledPluginValue } from '../lib/pluginEntries';
 import { PlaneUnion } from '../pages/channels/components/PlaneUnion';
-import { parseProviderConfig } from './GroupedPluginForm';
+import { parseProviderConfig } from '../lib/pluginConfigForm';
 import { PluginParamsForm } from './PluginParamsForm';
 import { PluginProviderConfigFields, type PluginConfigMetadata, type PluginProviderConfigMetadata as ProviderConfig } from './PluginConfigFields';
 import { PlaneSelect } from './PlaneSelect';

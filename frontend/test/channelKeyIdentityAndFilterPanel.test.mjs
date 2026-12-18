@@ -57,7 +57,7 @@ assert.match(fieldsSource, /<PluginProviderConfigFields meta=\{meta\}/);
 assert.match(editorSource, /if \(value === undefined\) delete preferences\[key\];\s*else preferences\[key\] = value/);
 assert.match(fieldsSource, /渠道配置（JSON）/, 'InterceptorSheet 应渲染渠道配置 JSON 编辑区');
 assert.match(interceptorSource, /providerConfigText/, 'InterceptorSheet 应维护渠道配置文本状态');
-assert.match(interceptorSource, /preferences_patch\[meta\.key\] = JSON\.parse\(t\)/, '渠道配置保存时应解析 JSON 写入 preferences_patch');
+assert.match(interceptorSource, /preferences_patch\[meta\.key\] = parseProviderConfig\(t, meta\.form\)/, '渠道配置保存时应解析 JSON 写入 preferences_patch');
 
 // 未展开的插件只显示一行，选中后与参数编辑区共用轮廓。
 assert.match(pipelineSource, /<PlaneUnion className="cp-plugin-open" header=\{row\}/, '选中的插件应就地展开');

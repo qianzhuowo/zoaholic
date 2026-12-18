@@ -1,4 +1,5 @@
-import { GroupedPluginForm, parseProviderConfig, type ConfigForm } from './GroupedPluginForm';
+import { GroupedPluginForm } from './GroupedPluginForm';
+import { parseProviderConfig, type ConfigForm } from '../lib/pluginConfigForm';
 import { useEffect, useState } from 'react';
 import { formatConfig } from '../lib/pluginEntries';
 import type { ParamSchema } from './PluginParamsForm';

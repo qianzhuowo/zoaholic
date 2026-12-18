@@ -207,3 +207,24 @@ id_ecdsa*
 /oauth_recovery/
 /runtime_disabled_keys.json
 /runtime_quota_snapshot.json
+
+# Local builds, package caches and ad-hoc checks (keep source tests and fixtures).
+/frontend/.gw-check-*
+/frontend/.vite-temp/
+/frontend/out/
+/frontend/.npm/
+/frontend/.pnpm/
+/frontend/test/*.local.*
+/frontend/test/*.scratch.*
+/frontend/playwright/.auth/
+/frontend/test-artifacts/
+/frontend/e2e-results/
+/test-artifacts/
+/tests/*.local.*
+/tests/*.scratch.*
+/test/test_local_*.py
+/tests/test_local_*.py
+*.lcov
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
