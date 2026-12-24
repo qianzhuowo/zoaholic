@@ -41,7 +41,7 @@ const style = readFileSync(path.resolve(__dirname, '../src/components/Intercepto
 assert.match(source, /<aside [^>]*data-channel-shelf=/, '侧栏的实际宽度供抽屉轮廓使用');
 assert.match(style, /@media \(min-width:1120px\)[\s\S]*?\.ips-shelf\[data-channel-shelf\][\s\S]*?background:transparent/);
 assert.match(source, /const entries = live \? enabledPlugins : pending/, '渠道编辑实时同步，API Key 面板保留本地草稿');
-assert.match(source, /if \(!update\.errors\.size\) submit\(entries, update\)/, '只同步通过校验的渠道配置');
+assert.match(source, /if \(!update\.errors\.size\) submit\(next, update\)/, '只同步通过校验的渠道配置');
 
 // Tab 和搜索过滤之后，应把已启用和未启用插件拆成两组展示。
 assert.match(source, /const selectedPlugins: PluginOption\[\] = \[\]/, '应保留已启用分组');
